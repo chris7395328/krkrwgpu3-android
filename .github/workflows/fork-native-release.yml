@@ -134,18 +134,47 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         working-directory: dist-c
         run: |
+          set -euo pipefail
+          test -f libkrkrwgpu3.so && test -f SHA256SUMS && test -f runtime.md
           tag="native-arm64-${GITHUB_SHA:0:7}-${GITHUB_RUN_NUMBER}"
+          title="Android arm64-v8a native single library (Hxv4 + Kirikiri Z) · ${tag#native-arm64-}"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "release $tag already exists; refusing to overwrite" >&2
-            exit 1
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+              libkrkrwgpu3.so SHA256SUMS runtime.md
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" \
+              --latest --title "$title" --notes-file runtime.md
+          else
+            gh release create "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --latest \
+              --title "$title" \
+              --notes-file runtime.md \
+              libkrkrwgpu3.so SHA256SUMS runtime.md
           fi
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
-            echo "tag $tag already exists; refusing to overwrite" >&2
-            exit 1
-          fi
-          gh release create "$tag" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "Android arm64-v8a native single library (Hxv4 + Kirikiri Z) · ${tag#native-arm64-}" \
-            --notes-file runtime.md \
-            libkrkrwgpu3.so SHA256SUMS runtime.md
+          releases_json="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")"
+          mapfile -t old_release_ids < <(
+            printf '%s' "$releases_json" | jq -r --arg keep "$tag" \
+              '.[][] | ((.tag_name // "") as $t | select($t != $keep and (($t | startswith("native-arm64-")) or ($t | startswith("tyn-arm64-")))) | .id)'
+          )
+          for rel_id in ${old_release_ids[@]+"${old_release_ids[@]}"}; do
+            if [ -n "$rel_id" ]; then
+              echo "Deleting old release id: $rel_id"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$rel_id"
+            fi
+          done
+          tags_json="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/tags?per_page=100")"
+          mapfile -t old_tags < <(
+            printf '%s' "$tags_json" | jq -r --arg keep "$tag" \
+              '.[][] | select(.name != $keep and ((.name | startswith("native-arm64-")) or (.name | startswith("tyn-arm64-")))) | .name'
+          )
+          for old_tag in ${old_tags[@]+"${old_tags[@]}"}; do
+            if [ -n "$old_tag" ]; then
+              echo "Deleting old tag: $old_tag"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$old_tag"
+            fi
+          done
+          final_json="$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")"
+          count="$(printf '%s' "$final_json" | jq '[.[][] | (.tag_name // "") | select(startswith("native-arm64-") or startswith("tyn-arm64-"))] | length')"
+          echo "Remaining native releases count: $count"
+          test "$count" -eq 1

@@ -47,6 +47,7 @@ public:
      * @return ロードに成功したら true
      */
     bool load(const tjs_char *filename);
+    void clear();
 
     static void clearStorageCache();
 

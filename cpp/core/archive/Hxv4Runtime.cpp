@@ -479,12 +479,14 @@ public:
     void AssignDomain(const std::string& domainId, const std::string& dstDomainRaw)
     {
         const std::string dstDom = NormalizeDom(dstDomainRaw);
+        const std::array<uint8_t, 8> rootHash = PathHash(u"");
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = domains_.find(domainId);
         if (it == domains_.end())
             return;
         auto& dom = it->second;
         auto& vmap = virtualDomains_[dstDom];
+        auto& fmap = fallbackFiles_[dstDom];
         for (const auto& rec : dom->records)
         {
             if (rec.archiveSlot != 0)
@@ -500,6 +502,7 @@ public:
             be.openFlag = dom->useRecordFlagBit0 ? ((rec.filterFlag & 1u) != 0)
                                                  : dom->effectiveOpenFlag;
             be.rawPassthrough = dom->rawPassthrough;
+            BindFallback(fmap, rec.fileHash, be, rec.domainHash == rootHash);
             vmap[DomainKey{rec.domainHash, rec.fileHash}] = std::move(be);
         }
     }
@@ -519,6 +522,7 @@ public:
             return;
         auto& dom = it->second;
         auto& vmap = virtualDomains_[dstDom];
+        auto& fmap = fallbackFiles_[dstDom];
         for (const auto& rec : dom->records)
         {
             if (rec.archiveSlot != 0)
@@ -538,10 +542,13 @@ public:
             if (rec.domainHash == srcDomainHash)
             {
                 vmap[DomainKey{dstPathHash, rec.fileHash}] = be;
+                if (dstPathHash == rootHash)
+                    BindFallback(fmap, rec.fileHash, be, true);
             }
             else if (alsoBindSubdirs)
             {
                 vmap[DomainKey{rec.domainHash, rec.fileHash}] = be;
+                BindFallback(fmap, rec.fileHash, be, false);
             }
         }
     }
@@ -551,6 +558,7 @@ public:
         const std::string dstDom = NormalizeDom(dstDomainRaw);
         std::lock_guard<std::mutex> lock(mutex_);
         virtualDomains_.erase(dstDom);
+        fallbackFiles_.erase(dstDom);
     }
 
     bool Lookup(const std::string& domainAndPath, BoundEntry& out)
@@ -566,28 +574,76 @@ public:
 
         std::lock_guard<std::mutex> lock(mutex_);
         auto dit = virtualDomains_.find(vdom);
-        if (dit == virtualDomains_.end())
-            return false;
-        auto fit = dit->second.find(DomainKey{pHash, fHash});
-        if (fit != dit->second.end())
+        if (dit != virtualDomains_.end())
         {
-            out = fit->second;
-            return true;
-        }
-        if (!dirNoSlash.empty() && dirNoSlash != dirSlash)
-        {
-            const std::array<uint8_t, 8> pHashAlt = PathHash(dirNoSlash);
-            fit = dit->second.find(DomainKey{pHashAlt, fHash});
+            auto fit = dit->second.find(DomainKey{pHash, fHash});
             if (fit != dit->second.end())
             {
                 out = fit->second;
                 return true;
+            }
+            if (!dirNoSlash.empty() && dirNoSlash != dirSlash)
+            {
+                const std::array<uint8_t, 8> pHashAlt = PathHash(dirNoSlash);
+                fit = dit->second.find(DomainKey{pHashAlt, fHash});
+                if (fit != dit->second.end())
+                {
+                    out = fit->second;
+                    return true;
+                }
+            }
+        }
+        if (dirSlash.empty())
+        {
+            auto fdit = fallbackFiles_.find(vdom);
+            if (fdit != fallbackFiles_.end())
+            {
+                auto fit2 = fdit->second.find(fHash);
+                if (fit2 != fdit->second.end())
+                {
+                    out = fit2->second.entry;
+                    return true;
+                }
             }
         }
         return false;
     }
 
 private:
+    struct Array32Hash
+    {
+        size_t operator()(const std::array<uint8_t, 32>& a) const noexcept
+        {
+            size_t h = 0;
+            std::memcpy(&h, a.data(), std::min(sizeof(h), a.size()));
+            size_t h2 = 0;
+            std::memcpy(&h2, a.data() + 8, std::min(sizeof(h2), a.size() - 8));
+            return h ^ (h2 + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        }
+    };
+
+    struct FallbackEntry
+    {
+        BoundEntry entry;
+        bool isRoot = false;
+    };
+
+    static void BindFallback(
+        std::unordered_map<std::array<uint8_t, 32>, FallbackEntry, Array32Hash>& fmap,
+        const std::array<uint8_t, 32>& fHash,
+        const BoundEntry& be,
+        bool isRoot)
+    {
+        if (isRoot)
+        {
+            fmap[fHash] = FallbackEntry{be, true};
+        }
+        else if (fmap.find(fHash) == fmap.end())
+        {
+            fmap[fHash] = FallbackEntry{be, false};
+        }
+    }
+
     static std::string NormalizeDom(const std::string& raw)
     {
         std::string d = ToLowerAscii(raw);
@@ -596,8 +652,20 @@ private:
 
     static void ResolveOpenFlagByAdler(MountedDomain& dom, const DripFilterManager& fm)
     {
-        for (const auto& rec : dom.records)
+        constexpr tjs_uint64 kMaxProbeSize = 32u * 1024u * 1024u;
+        constexpr tjs_uint64 kTotalProbeBudget = 8u * 1024u * 1024u;
+        constexpr size_t kMaxProbeCount = 4;
+        struct Candidate
         {
+            tjs_uint64 size = 0;
+            size_t recIdx = 0;
+            tjs_uint xp3Idx = 0;
+        };
+        std::vector<Candidate> candidates;
+        candidates.reserve(dom.records.size());
+        for (size_t i = 0; i < dom.records.size(); ++i)
+        {
+            const auto& rec = dom.records[i];
             if (rec.archiveSlot != 0)
                 continue;
             const std::string fake = krkr::hxv4::MakeFakeNameUtf8(rec.id);
@@ -605,33 +673,51 @@ private:
             if (fit == dom.fakeNameToIdx.end())
                 continue;
             const auto& item = dom.xp3->ItemVector[fit->second];
-            if (item.OrgSize == 0 || item.OrgSize > 262144 || item.FileHash == 0)
+            if (item.OrgSize == 0 || item.OrgSize > kMaxProbeSize || item.FileHash == 0)
                 continue;
+            candidates.push_back(Candidate{item.OrgSize, i, fit->second});
+        }
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const Candidate& a, const Candidate& b) {
+                      if (a.size != b.size)
+                          return a.size < b.size;
+                      return a.recIdx < b.recIdx;
+                  });
+        if (candidates.size() > kMaxProbeCount)
+            candidates.resize(kMaxProbeCount);
 
-            Bytes raw;
+        Bytes raw;
+        Bytes buf;
+        tjs_uint64 totalBytesRead = 0;
+        for (size_t ci = 0; ci < candidates.size(); ++ci)
+        {
+            const auto& cand = candidates[ci];
+            if (ci > 0 && totalBytesRead + cand.size > kTotalProbeBudget)
+                break;
+            const auto& rec = dom.records[cand.recIdx];
+            const auto& item = dom.xp3->ItemVector[cand.xp3Idx];
+
             try
             {
-                std::unique_ptr<tTJSBinaryStream> st(dom.xp3->CreateRawStreamByIndex(fit->second));
+                std::unique_ptr<tTJSBinaryStream> st(dom.xp3->CreateRawStreamByIndex(cand.xp3Idx));
+                if (!st)
+                    continue;
                 raw.resize(static_cast<size_t>(item.OrgSize));
                 if (st->Read(raw.data(), static_cast<tjs_uint>(raw.size())) != raw.size())
                     continue;
-            }
-            catch (...)
-            {
-                continue;
-            }
+                totalBytesRead += cand.size;
 
-            const uint32_t expected = static_cast<uint32_t>(item.FileHash);
-            const auto check = [&](const Bytes& buf) -> bool
-            {
-                return static_cast<uint32_t>(adler32(1L, buf.data(), static_cast<uInt>(buf.size()))) ==
-                       expected;
-            };
+                const uint32_t expected = static_cast<uint32_t>(item.FileHash);
+                const auto check = [&](const Bytes& data) -> bool
+                {
+                    return static_cast<uint32_t>(adler32(1L, data.data(), static_cast<uInt>(data.size()))) ==
+                           expected;
+                };
 
-            const bool descOpen = (dom.desc.flags & 1u) != 0;
-            // Test descriptor openFlag first (per Hxv4 spec).
-            {
-                Bytes buf = raw;
+                const bool descOpen = (dom.desc.flags & 1u) != 0;
+                buf.resize(raw.size());
+                // Test descriptor openFlag first (per Hxv4 spec).
+                std::memcpy(buf.data(), raw.data(), raw.size());
                 fm.StateForEntry(rec.entryKey, descOpen).Apply(0, buf.data(), buf.size());
                 if (check(buf))
                 {
@@ -639,10 +725,8 @@ private:
                     dom.openFlagResolved = true;
                     return;
                 }
-            }
-            // Test flipped openFlag.
-            {
-                Bytes buf = raw;
+                // Test flipped openFlag.
+                std::memcpy(buf.data(), raw.data(), raw.size());
                 fm.StateForEntry(rec.entryKey, !descOpen).Apply(0, buf.data(), buf.size());
                 if (check(buf))
                 {
@@ -650,10 +734,8 @@ private:
                     dom.openFlagResolved = true;
                     return;
                 }
-            }
-            // Test per-record filterFlag bit 0.
-            {
-                Bytes buf = raw;
+                // Test per-record filterFlag bit 0.
+                std::memcpy(buf.data(), raw.data(), raw.size());
                 fm.StateForEntry(rec.entryKey, (rec.filterFlag & 1u) != 0)
                     .Apply(0, buf.data(), buf.size());
                 if (check(buf))
@@ -662,13 +744,21 @@ private:
                     dom.openFlagResolved = true;
                     return;
                 }
+                // Test unencrypted raw stream.
+                if (check(raw))
+                {
+                    dom.rawPassthrough = true;
+                    dom.openFlagResolved = true;
+                    return;
+                }
             }
-            // Test unencrypted raw stream.
-            if (check(raw))
+            catch (const std::bad_alloc&)
             {
-                dom.rawPassthrough = true;
-                dom.openFlagResolved = true;
                 return;
+            }
+            catch (...)
+            {
+                continue;
             }
             // Keep trying another sample if this single entry used an atypical mode.
         }
@@ -681,6 +771,9 @@ private:
     std::unordered_map<std::string, std::shared_ptr<MountedDomain>> domains_;
     std::unordered_map<std::string, std::unordered_map<DomainKey, BoundEntry, DomainKeyHash>>
         virtualDomains_;
+    std::unordered_map<std::string,
+                       std::unordered_map<std::array<uint8_t, 32>, FallbackEntry, Array32Hash>>
+        fallbackFiles_;
 };
 
 class tTVPHxv4CompoundStorageMedia : public tTVPStorageMedia
