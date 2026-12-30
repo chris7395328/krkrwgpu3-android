@@ -1762,7 +1762,7 @@ bool ParseBresStorageKey(const std::string& raw, std::string& outKey)
         return false;
     std::string inner = s.substr(prefix.size(), s.size() - prefix.size() - 1);
     if (inner.empty() || inner.find('/') != std::string::npos ||
-        inner.find('\\') != std::string::npos)
+        inner.find('\\') != std::string::npos || inner.find('\0') != std::string::npos)
         return false;
     outKey = std::move(inner);
     return true;
@@ -1803,6 +1803,140 @@ std::vector<std::string> CollectBootstrapPrefixCandidates(const std::vector<std:
     return out;
 }
 
+int ParseHexDigit(char ch)
+{
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return ch - 'A' + 10;
+    return -1;
+}
+
+bool TryReadCfHexEscape(const std::string& val, size_t xPos, uint16_t& outUnit, size_t& outNextPos)
+{
+    if (xPos >= val.size() || (val[xPos] != 'x' && val[xPos] != 'X'))
+        return false;
+    size_t j = xPos + 1;
+    uint32_t code = 0;
+    int digits = 0;
+    while (j < val.size() && digits < 4)
+    {
+        int d = ParseHexDigit(val[j]);
+        if (d < 0)
+            break;
+        code = (code << 4) | static_cast<uint32_t>(d);
+        ++j;
+        ++digits;
+    }
+    if (digits == 0)
+        return false;
+    outUnit = static_cast<uint16_t>(code);
+    outNextPos = j;
+    return true;
+}
+
+std::string UnescapeCfQuotedValue(const std::string& val)
+{
+    std::string out;
+    out.reserve(val.size());
+    for (size_t i = 0; i < val.size(); ++i)
+    {
+        if (val[i] != '\\')
+        {
+            out.push_back(val[i]);
+            continue;
+        }
+        if (i + 1 >= val.size())
+        {
+            out.push_back('\\');
+            break;
+        }
+        char next = val[i + 1];
+        switch (next)
+        {
+        case '\\':
+            out.push_back('\\');
+            ++i;
+            break;
+        case '"':
+            out.push_back('"');
+            ++i;
+            break;
+        case '\'':
+            out.push_back('\'');
+            ++i;
+            break;
+        case 'n':
+            out.push_back('\n');
+            ++i;
+            break;
+        case 'r':
+            out.push_back('\r');
+            ++i;
+            break;
+        case 't':
+            out.push_back('\t');
+            ++i;
+            break;
+        case 'x':
+        case 'X':
+        {
+            uint16_t w = 0;
+            size_t nextPos = i;
+            if (!TryReadCfHexEscape(val, i + 1, w, nextPos))
+            {
+                out.push_back('\\');
+                out.push_back(next);
+                ++i;
+                break;
+            }
+            if (w == 0)
+            {
+                i = nextPos - 1;
+                break;
+            }
+            if (w >= 0xD800u && w <= 0xDBFFu)
+            {
+                if (nextPos + 1 < val.size() && val[nextPos] == '\\')
+                {
+                    uint16_t w2 = 0;
+                    size_t nextPos2 = nextPos;
+                    if (TryReadCfHexEscape(val, nextPos + 1, w2, nextPos2) && w2 >= 0xDC00u &&
+                        w2 <= 0xDFFFu)
+                    {
+                        std::u16string pair{static_cast<char16_t>(w), static_cast<char16_t>(w2)};
+                        out += Utf16ToUtf8(pair);
+                        i = nextPos2 - 1;
+                        break;
+                    }
+                }
+                out += "\xEF\xBF\xBD";
+                i = nextPos - 1;
+                break;
+            }
+            if (w >= 0xDC00u && w <= 0xDFFFu)
+            {
+                out += "\xEF\xBF\xBD";
+                i = nextPos - 1;
+                break;
+            }
+            std::u16string single{static_cast<char16_t>(w)};
+            out += Utf16ToUtf8(single);
+            i = nextPos - 1;
+            break;
+        }
+        default:
+            out.push_back('\\');
+            out.push_back(next);
+            ++i;
+            break;
+        }
+    }
+    return out;
+}
+
 void ParseConfigLine(const std::string& rawLine, std::vector<PeOptionPair>& out)
 {
     std::string line = TrimAscii(rawLine);
@@ -1820,7 +1954,7 @@ void ParseConfigLine(const std::string& rawLine, std::vector<PeOptionPair>& out)
     if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
                             (val.front() == '\'' && val.back() == '\'')))
     {
-        val = val.substr(1, val.size() - 2);
+        val = UnescapeCfQuotedValue(val.substr(1, val.size() - 2));
     }
     out.push_back(PeOptionPair{std::move(key), std::move(val)});
 }
@@ -2232,10 +2366,10 @@ bool NormalizeSteamStub31X86(const Bytes& input, Bytes& output)
     if (!CheckedAdd(codeSec->rawOffset, delta, codeOff) || !CheckedAdd(codeOff, codeSize, codeEnd) ||
         codeEnd > input.size())
         return false;
-    if ((codeSize + 16) % 16 != 0)
+    size_t ctSize = 0;
+    if (!CheckedAdd(size_t{16}, codeSize, ctSize) || (ctSize % 16) != 0)
         return false;
-
-    Bytes ct(16 + codeSize);
+    Bytes ct(ctSize);
     std::memcpy(ct.data(), stolen, 16);
     std::memcpy(ct.data() + 16, input.data() + codeOff, codeSize);
     if (!Aes256CbcDecryptInPlace(ct.data(), ct.size(), aesKey, aesIv))
@@ -3465,14 +3599,35 @@ bool TryAnalyzePeImage(const uint8_t* image,
         return false;
     }
 
-    std::string text127Utf8;
-    if (!DecodeUtf16LeStrict(text127, text127Len, text127Utf8))
-    {
-        SetError(error, "TEXT/127 invalid UTF-16LE");
-        return false;
-    }
     std::string startupKey;
-    if (!ParseBresStorageKey(text127Utf8, startupKey))
+    bool keyParsed = false;
+    {
+        const uint8_t* u16Ptr = text127;
+        size_t u16Len = text127Len;
+        if (u16Len >= 2 && u16Ptr[0] == 0xFF && u16Ptr[1] == 0xFE)
+        {
+            u16Ptr += 2;
+            u16Len -= 2;
+        }
+        std::string text127Utf8;
+        if (DecodeUtf16LeStrict(u16Ptr, u16Len, text127Utf8))
+            keyParsed = ParseBresStorageKey(TrimAscii(text127Utf8), startupKey);
+    }
+    if (!keyParsed)
+    {
+        const uint8_t* u8Ptr = text127;
+        size_t u8Len = text127Len;
+        if (u8Len >= 3 && u8Ptr[0] == 0xEF && u8Ptr[1] == 0xBB && u8Ptr[2] == 0xBF)
+        {
+            u8Ptr += 3;
+            u8Len -= 3;
+        }
+        std::string text127Ascii(reinterpret_cast<const char*>(u8Ptr), u8Len);
+        while (!text127Ascii.empty() && text127Ascii.back() == '\0')
+            text127Ascii.pop_back();
+        keyParsed = ParseBresStorageKey(TrimAscii(text127Ascii), startupKey);
+    }
+    if (!keyParsed)
     {
         SetError(error, "TEXT/127 is not a bres://./<key>/ URI");
         return false;
@@ -3512,20 +3667,38 @@ bool TryAnalyzePeImage(const uint8_t* image,
         }
     }
 
-    // Fallback: scan non-executable data sections at 4-byte alignment if the opcode pattern moved.
+    // Fallback: scan merged non-executable, non-.rsrc data ranges with a global bounded budget.
     if (!saltFound && startupEncLen >= 8)
     {
+        std::vector<std::pair<size_t, size_t>> rawRanges;
         for (const auto& sec : pe.sections)
         {
             if (sec.IsExecutable() || sec.rawSize < kResourceSaltLen)
                 continue;
+            if (sec.name == ".rsrc")
+                continue;
             size_t secEnd = 0;
             if (!CheckedAdd(sec.rawOffset, sec.rawSize, secEnd) || secEnd > imageSize)
                 continue;
-            // Probe common page/16-byte aligned positions first (fast, bounded).
-            size_t steps = 0;
-            for (size_t off = sec.rawOffset; off + kResourceSaltLen <= secEnd && steps < 4096;
-                 off += 16, ++steps)
+            rawRanges.emplace_back(sec.rawOffset, secEnd);
+        }
+        std::sort(rawRanges.begin(), rawRanges.end());
+        std::vector<std::pair<size_t, size_t>> mergedRanges;
+        for (const auto& r : rawRanges)
+        {
+            if (mergedRanges.empty() || r.first > mergedRanges.back().second)
+                mergedRanges.push_back(r);
+            else if (r.second > mergedRanges.back().second)
+                mergedRanges.back().second = r.second;
+        }
+
+        constexpr size_t kMaxFallbackSaltSteps = 32768;
+        size_t totalSteps = 0;
+        for (const auto& range : mergedRanges)
+        {
+            for (size_t off = range.first;
+                 off + kResourceSaltLen <= range.second && totalSteps < kMaxFallbackSaltSteps;
+                 off += 16, ++totalSteps)
             {
                 Bytes probe = DecryptBresResource(startupEnc, std::min<size_t>(startupEncLen, 16),
                                                   startupKey, image + off, kResourceSaltLen);
@@ -3543,7 +3716,7 @@ bool TryAnalyzePeImage(const uint8_t* image,
                     }
                 }
             }
-            if (saltFound)
+            if (saltFound || totalSteps >= kMaxFallbackSaltSteps)
                 break;
         }
     }

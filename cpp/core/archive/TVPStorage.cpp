@@ -862,9 +862,18 @@ static bool TVPTryRouteHxv4AutoPath(const ttstr& name, bool mounting)
     if (!subPart.IsEmpty() && subPart.GetLastChar() != TJS_N('/'))
         subPart += TJS_N('/');
 
-    if (!Hxv4IsArchiveEncrypted(arcPart))
+    if (arcPart.IsEmpty())
+    {
+        Hxv4InvokeAutoPathCallback(TJS_N(">"), subPart, mounting);
+        return true;
+    }
+
+    ttstr resolvedArc;
+    if (!Hxv4ResolveProjectCaseInsensitive(arcPart, resolvedArc))
         return false;
-    Hxv4InvokeAutoPathCallback(arcPart, subPart, mounting);
+    if (!Hxv4IsArchiveEncrypted(resolvedArc))
+        return false;
+    Hxv4InvokeAutoPathCallback(resolvedArc, subPart, mounting);
     return true;
 }
 //---------------------------------------------------------------------------

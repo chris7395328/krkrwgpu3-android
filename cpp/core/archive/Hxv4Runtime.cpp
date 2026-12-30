@@ -93,6 +93,11 @@ bool EqualsIgnoreCaseAscii(const std::string& a, const std::string& b)
     return ToLowerAscii(a) == ToLowerAscii(b);
 }
 
+void Hxv4ImportantLog(const std::string& msg)
+{
+    TVPAddImportantLog(ttstr(msg.c_str()));
+}
+
 bool ReadHxv4Desc(tTJSBinaryStream* st, Hxv4Descriptor& outDesc)
 {
     tTVPXP3Hxv4Descriptor raw;
@@ -423,6 +428,7 @@ public:
         {
             HXV4_LOGW("CompoundStorageMedia mount failed opening %s",
                       parsed.resolvedNormPath.AsStdString().c_str());
+            Hxv4ImportantLog("Hxv4 mount failed opening archive");
             return -1;
         }
 
@@ -450,15 +456,23 @@ public:
         if (fmValid)
             ResolveOpenFlagByAdler(*dom, fmCopy);
 
-        std::lock_guard<std::mutex> lock(mutex_);
-        const int idx = nextMountIdx_++;
-        domains_[std::to_string(idx)] = std::move(dom);
+        const size_t recCount = dom->records.size();
+        const bool effOpen = dom->effectiveOpenFlag;
+        [[maybe_unused]] const bool rawPass = dom->rawPassthrough;
+        [[maybe_unused]] const bool recBit0 = dom->useRecordFlagBit0;
+
+        int idx = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            idx = nextMountIdx_++;
+            domains_[std::to_string(idx)] = std::move(dom);
+        }
         HXV4_LOGI("mounted domain %d: %s (%zu records, open=%d, raw=%d, recBit0=%d)", idx,
-                  parsed.resolvedNormPath.AsStdString().c_str(),
-                  domains_[std::to_string(idx)]->records.size(),
-                  domains_[std::to_string(idx)]->effectiveOpenFlag ? 1 : 0,
-                  domains_[std::to_string(idx)]->rawPassthrough ? 1 : 0,
-                  domains_[std::to_string(idx)]->useRecordFlagBit0 ? 1 : 0);
+                  parsed.resolvedNormPath.AsStdString().c_str(), recCount, effOpen ? 1 : 0,
+                  rawPass ? 1 : 0, recBit0 ? 1 : 0);
+        Hxv4ImportantLog("Hxv4 mounted domain " + std::to_string(idx) + " (" +
+                         std::to_string(recCount) + " records, open=" + (effOpen ? "1" : "0") +
+                         ")");
         return idx;
     }
 
@@ -893,8 +907,8 @@ public:
                                       tTJSVariant* result,
                                       iTJSDispatch2*) override
     {
-        if (!membername || !result)
-            return TJS_E_MEMBERNOTFOUND;
+        if (!membername)
+            return TJS_E_NOTIMPL;
         CompoundMediaMethod::Kind kind;
         if (!TJS_strcmp(membername, TJS_N("pathHash")))
             kind = CompoundMediaMethod::Kind::PathHash;
@@ -913,6 +927,8 @@ public:
         else
             return TJS_E_MEMBERNOTFOUND;
 
+        if (!result)
+            return TJS_E_INVALIDPARAM;
         iTJSDispatch2* fn = new CompoundMediaMethod(backend_, kind);
         *result = tTJSVariant(fn, fn);
         fn->Release();
@@ -928,12 +944,12 @@ public:
                                        iTJSDispatch2* objthis) override
     {
         if (!membername)
-            return TJS_E_MEMBERNOTFOUND;
+            return TJS_E_NOTIMPL;
         tTJSVariant fnVar;
         tjs_error er = PropGet(flag, membername, hint, &fnVar, objthis);
         if (TJS_FAILED(er))
             return er;
-        return fnVar.AsObjectNoAddRef()->FuncCall(flag, nullptr, hint, result, numparams, param,
+        return fnVar.AsObjectNoAddRef()->FuncCall(flag, nullptr, nullptr, result, numparams, param,
                                                   objthis);
     }
 
@@ -1051,24 +1067,25 @@ public:
         tTJSVariantClosure cb{};
         if (param[1]->Type() == tvtObject)
             cb = param[1]->AsObjectClosure();
-        const auto releaseCb = [&]()
+        struct ClosureGuard
         {
-            if (cb.Object || cb.ObjThis)
+            tTJSVariantClosure& c;
+            ~ClosureGuard()
             {
-                cb.Release();
-                cb = {};
+                if (c.Object || c.ObjThis)
+                {
+                    c.Release();
+                    c = {};
+                }
             }
-        };
+        } cbGuard{cb};
 
         Hxv4ExeBundle bundleCopy;
         std::string projDir;
         {
             std::lock_guard<std::mutex> lock(GetState().mutex);
             if (!GetState().active)
-            {
-                releaseCb();
                 return TJS_E_FAIL;
-            }
             bundleCopy = GetState().bundle;
             projDir = GetState().projectDir;
         }
@@ -1080,7 +1097,7 @@ public:
                                                 shared, &err))
         {
             HXV4_LOGW("DeriveBootstrapShared failed: %s", err.c_str());
-            releaseCb();
+            Hxv4ImportantLog("Hxv4 bootStrap DeriveBootstrapShared failed: " + err);
             return TJS_E_FAIL;
         }
 
@@ -1154,7 +1171,7 @@ public:
         if (!krkr::hxv4::DeriveFilterManager(bundleCopy.params, shared.material, nonce0, fm, &err))
         {
             HXV4_LOGW("DeriveFilterManager failed: %s", err.c_str());
-            releaseCb();
+            Hxv4ImportantLog("Hxv4 bootStrap DeriveFilterManager failed: " + err);
             return TJS_E_FAIL;
         }
 
@@ -1163,10 +1180,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(GetState().mutex);
             if (!GetState().active)
-            {
-                releaseCb();
                 return TJS_E_FAIL;
-            }
             hadOldCb = GetState().hasAutoPathCallback;
             oldCb = GetState().autoPathCallback;
             GetState().autoPathCallback = cb;
@@ -1182,6 +1196,8 @@ public:
             oldCb.Release();
 
         HXV4_LOGI("System.bootStrap initialized (nonce0Verified=%d)", nonce0Verified ? 1 : 0);
+        Hxv4ImportantLog(std::string("Hxv4 bootStrap initialized (nonce0Verified=") +
+                         (nonce0Verified ? "1" : "0") + ")");
         if (result)
         {
             Bytes ret = krkr::hxv4::DeriveKeyBlock(shared.material.data(), shared.material.size(),
@@ -1307,6 +1323,7 @@ public:
         {
             HXV4_LOGW("parseArchiveIndex failed for %s: %s", resolvedNorm.AsStdString().c_str(),
                       err.c_str());
+            Hxv4ImportantLog("Hxv4 parseArchiveIndex failed: " + err);
             return TJS_S_OK;
         }
 
@@ -1342,7 +1359,19 @@ bool Hxv4ProbeProjectExeBytes(const ttstr& localExePath,
     Hxv4ExeBundle bundle;
     std::string err;
     if (!krkr::hxv4::AnalyzeKrkrExeBytes(exeBytes, bundle, &err))
+    {
+        const bool nonHxv4Miss =
+            (err == "no valid PE image found" || err == "RCDATA/STARTUP.TJS missing" ||
+             err == "TEXT/127 missing" || err == "TEXT/127 is not a bres://./<key>/ URI" ||
+             err == "no PE yielded valid Hxv4 bres resources");
+        if (!nonHxv4Miss)
+        {
+            HXV4_LOGW("AnalyzeKrkrExeBytes failed for %s: %s", localExePath.AsStdString().c_str(),
+                      err.c_str());
+            Hxv4ImportantLog("Hxv4 exe probe failed: " + err);
+        }
         return false;
+    }
 
     const std::string logStartupKey = bundle.startupKey;
     const std::string logBootstrapKey = bundle.bootstrapKey;
@@ -1407,6 +1436,10 @@ bool Hxv4ProbeProjectExeBytes(const ttstr& localExePath,
     HXV4_LOGI("Hxv4 session activated from %s (startupKey=%s, bootstrapKey=%s, seeds=%zu)",
               localExePath.AsStdString().c_str(), logStartupKey.c_str(), logBootstrapKey.c_str(),
               logSeedCount);
+    Hxv4ImportantLog(std::string("Hxv4 session activated (startupKey=") +
+                     (logStartupKey.empty() ? "0" : "1") +
+                     ", bootstrapKey=" + (logBootstrapKey.empty() ? "0" : "1") +
+                     ", seeds=" + std::to_string(logSeedCount) + ")");
     return true;
 }
 
@@ -1462,6 +1495,15 @@ bool Hxv4HandleLinkZ(const ttstr& pluginStorageName)
     iTJSDispatch2* global = TVPGetScriptDispatch();
     if (!global)
         return false;
+    struct DispatchGuard
+    {
+        iTJSDispatch2* d;
+        ~DispatchGuard()
+        {
+            if (d)
+                d->Release();
+        }
+    } globalGuard{global};
 
     tTJSVariant sysVar;
     if (TJS_SUCCEEDED(global->PropGet(TJS_MEMBERMUSTEXIST, TJS_N("System"), nullptr, &sysVar, global)) &&
@@ -1499,9 +1541,12 @@ bool Hxv4HandleLinkZ(const ttstr& pluginStorageName)
         stor->PropSet(TJS_MEMBERENSURE | TJS_IGNOREPROP, TJS_N("CompoundStorageMedia"), nullptr,
                       &vCsm, stor);
         csmCls->Release();
+
+        tTJSVariant vRootDom(TJS_N("."));
+        stor->PropSet(TJS_MEMBERENSURE | TJS_IGNOREPROP, TJS_N("rootDomain_"), nullptr, &vRootDom,
+                      stor);
     }
 
-    global->Release();
     HXV4_LOGI("linkZ registered Hxv4 bootstrap globals for %s",
               pluginStorageName.AsStdString().c_str());
     return true;
@@ -1596,22 +1641,28 @@ bool Hxv4ResolveProjectCaseInsensitive(const ttstr& normalizedOrLocalPath,
     if (raw.empty())
         return false;
 
-    ttstr norm;
-    try
+    const auto tryAcceptExisting = [&](const ttstr& cand) -> bool
     {
-        norm = TVPNormalizeStorageName(ttstr(raw.c_str()));
-    }
-    catch (...)
-    {
-        return false;
-    }
-    if (TVPIsExistentStorageNoSearchNoNormalize(norm))
-    {
-        outNormalizedPath = norm;
-        if (outLocalPath)
-            *outLocalPath = TVPGetLocallyAccessibleName(norm).AsStdString();
-        return true;
-    }
+        try
+        {
+            if (!TVPIsExistentStorageNoSearchNoNormalize(cand))
+                return false;
+            outNormalizedPath = cand;
+            if (outLocalPath)
+            {
+                const std::string candLower = ToLowerAscii(cand.AsStdString());
+                if (candLower.rfind("file://", 0) == 0)
+                    *outLocalPath = TVPGetLocallyAccessibleName(cand).AsStdString();
+                else
+                    outLocalPath->clear();
+            }
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    };
 
     std::string projectDir;
     {
@@ -1620,28 +1671,128 @@ bool Hxv4ResolveProjectCaseInsensitive(const ttstr& normalizedOrLocalPath,
     }
     if (projectDir.empty())
         projectDir = TVPNativeProjectDir.AsStdString();
-    if (projectDir.empty())
-        return false;
 
-    ttstr projDirNorm;
+    const std::string projRootStr =
+        !TVPProjectDir.IsEmpty() ? TVPProjectDir.AsStdString() : projectDir;
+    std::string projNormLower;
+    if (!projRootStr.empty())
+    {
+        try
+        {
+            ttstr projDirNorm = TVPNormalizeStorageName(ttstr(projRootStr.c_str()));
+            if (!projDirNorm.IsEmpty())
+            {
+                projNormLower = ToLowerAscii(
+                    EnsureTrailingSlash(NormalizeSlashes(projDirNorm.AsStdString())));
+            }
+        }
+        catch (...)
+        {
+            projNormLower.clear();
+        }
+    }
+
+    // Step A: Try normalizing against current media/path first so cwd-relative file://
+    // paths and active arc://./ entries are never shadowed by project-root files.
+    ttstr rawNorm;
     try
     {
-        projDirNorm = TVPNormalizeStorageName(TVPProjectDir);
+        rawNorm = TVPNormalizeStorageName(ttstr(raw.c_str()));
     }
     catch (...)
     {
-        return false;
+        rawNorm.Clear();
     }
-    const std::string projNormLower = ToLowerAscii(
-        EnsureTrailingSlash(NormalizeSlashes(projDirNorm.AsStdString())));
-    const std::string queryNormLower = ToLowerAscii(NormalizeSlashes(norm.AsStdString()));
-    if (queryNormLower.size() <= projNormLower.size() ||
-        queryNormLower.compare(0, projNormLower.size(), projNormLower) != 0)
-    {
+    if (!rawNorm.IsEmpty() && tryAcceptExisting(rawNorm))
+        return true;
+
+    // Step B: Resolve within project directory (handles arc://./ cwd and case mismatch).
+    if (projectDir.empty() || projNormLower.empty())
         return false;
+
+    const std::string rawSlash = NormalizeSlashes(raw);
+    const size_t colonPos = rawSlash.find(':');
+    bool hasScheme = false;
+    if (colonPos != std::string::npos && colonPos > 0)
+    {
+        hasScheme = true;
+        for (size_t i = 0; i < colonPos; ++i)
+        {
+            const unsigned char c = static_cast<unsigned char>(rawSlash[i]);
+            const bool isAlpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+            const bool isDigit = (c >= '0' && c <= '9');
+            if (i == 0 ? !isAlpha : !(isAlpha || isDigit || c == '+' || c == '-' || c == '.'))
+            {
+                hasScheme = false;
+                break;
+            }
+        }
+    }
+    const bool isAbsUnix = (!rawSlash.empty() && rawSlash.front() == '/');
+
+    ttstr norm;
+    std::string queryNormLower;
+    if (!rawNorm.IsEmpty())
+    {
+        const std::string rawNormLower = ToLowerAscii(NormalizeSlashes(rawNorm.AsStdString()));
+        if (rawNormLower.size() > projNormLower.size() &&
+            rawNormLower.compare(0, projNormLower.size(), projNormLower) == 0)
+        {
+            norm = rawNorm;
+            queryNormLower = rawNormLower;
+        }
+    }
+
+    if (norm.IsEmpty())
+    {
+        if (hasScheme || isAbsUnix)
+            return false;
+        std::string relRaw = rawSlash;
+        while (relRaw.rfind("./", 0) == 0)
+            relRaw.erase(0, 2);
+        if (relRaw.empty() || relRaw.back() == '/')
+            return false;
+
+        // Reject any ".." segment before normalization so relative inputs cannot escape projectDir.
+        size_t sp = 0;
+        while (sp < relRaw.size())
+        {
+            size_t next = relRaw.find('/', sp);
+            std::string seg =
+                (next == std::string::npos) ? relRaw.substr(sp) : relRaw.substr(sp, next - sp);
+            if (seg == "..")
+                return false;
+            if (next == std::string::npos)
+                break;
+            sp = next + 1;
+        }
+
+        ttstr candNorm;
+        try
+        {
+            candNorm = TVPNormalizeStorageName(
+                ttstr((EnsureTrailingSlash(projRootStr) + relRaw).c_str()));
+        }
+        catch (...)
+        {
+            return false;
+        }
+        const std::string candNormLower = ToLowerAscii(NormalizeSlashes(candNorm.AsStdString()));
+        if (candNormLower.size() <= projNormLower.size() ||
+            candNormLower.compare(0, projNormLower.size(), projNormLower) != 0)
+        {
+            return false;
+        }
+        if (tryAcceptExisting(candNorm))
+            return true;
+        norm = candNorm;
+        queryNormLower = candNormLower;
     }
 
     std::string rel = queryNormLower.substr(projNormLower.size());
+    if (rel.empty() || rel.back() == '/')
+        return false;
+
     std::string cur = StripTrailingSlash(projectDir);
     size_t pos = 0;
     while (pos < rel.size())
