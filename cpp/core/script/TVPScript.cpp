@@ -19,6 +19,7 @@
 #include "TVPEvent.h"
 #include "TVPSystem.h"
 #include "TVPStorage.h"
+#include "Hxv4Runtime.h"
 #include "TVPDebug.h"
 #include "TVPMsg.h"
 #include "Random.h"
@@ -765,6 +766,22 @@ void TVPInitScriptEngine()
 
     tTJSVariant val;
 
+    if (TVPGetCommandLine(TJS_N("-readencoding"), &val))
+    {
+        ttstr enc(val);
+        if (!enc.IsEmpty())
+        {
+            try
+            {
+                TVPSetDefaultReadEncoding(enc);
+            }
+            catch (...)
+            {
+                TVPAddLog(ttstr(TJS_N("(info) Ignored unsupported -readencoding: ")) + enc);
+            }
+        }
+    }
+
     // Set eval expression mode
     if (TVPGetCommandLine(TJS_N("-evalcontext"), &val))
     {
@@ -909,6 +926,7 @@ void TVPUninitScriptEngine()
     TVPScriptEngineUninit = true;
 
     TJS::TJSClearHostDebugLineHook();
+    Hxv4Shutdown();
     // TVPScriptEngine->Shutdown();
     TVPScriptEngine->Release();
     /*
@@ -1486,6 +1504,8 @@ static void TVPAddAllProjectArchivesToAutoPath()
 
     for (const std::string& xp3 : xp3s)
     {
+        if (Hxv4IsActive() && Hxv4IsArchiveEncrypted(nativeDir + ttstr(xp3)))
+            continue;
         try
         {
             TVPAddAutoPath(TJS_N("file://") + (nativeDir + ttstr(xp3)) + TVPArchiveDelimiter);
@@ -1665,17 +1685,30 @@ void TVPExecuteStartupScript()
         }
     }
 
-    // execute "startup.tjs"
+    // execute "startup.tjs" (or bres:// startup bytecode when Hxv4 is active)
     try
     {
-        ttstr place(TVPSearchPlacedPath(TVPStartupScriptName));
+        const bool hxv4Active = Hxv4IsActive();
+        const ttstr startupTarget = hxv4Active ? Hxv4StartupScriptOverride() : TVPStartupScriptName;
+        ttstr place(TVPSearchPlacedPath(startupTarget));
         TVPAddLog(TJS_N("(info) Loading startup script : ") + place);
         TVPStartupSuccess = false;
         try
         {
-            iTJSTextReadStream* stream = TVPCreateTextStreamForRead(place, "");
-            stream->Destruct();
-            TVPExecuteStorage(TVPStartupScriptName);
+            bool isBytecode = false;
+            std::unique_ptr<tTJSBinaryStream> probe(TVPCreateBinaryStreamForRead(place, TJS_N("")));
+            if (probe)
+            {
+                tjs_uint8 hdr[8] = {};
+                const tjs_uint got = probe->Read(hdr, 8);
+                isBytecode = (got == 8 && memcmp(hdr, "TJS2100\0", 8) == 0);
+            }
+            if (!isBytecode)
+            {
+                iTJSTextReadStream* stream = TVPCreateTextStreamForRead(place, TJS_N(""));
+                stream->Destruct();
+            }
+            TVPExecuteStorage(startupTarget);
             TVPStartupSuccess = true;
         }
         catch (const TJS::eTJS& e)
@@ -1683,6 +1716,8 @@ void TVPExecuteStartupScript()
             // 诊断：startup.tjs 抛出的异常（会被下方 fallback 吞掉并重跑
             // System/Initialize.tjs，导致二次初始化系列问题）
             TVPAddLog(ttstr(TJS_N("[diag] startup script threw: ")) + e.GetMessage());
+            if (hxv4Active)
+                throw;
             if (!TVPIsExistentStorage(TJS_N("System/Initialize.tjs")))
             {
                 // 归档发现兜底：目录模式未解包（游戏打包在 *.xp3 内）时，
@@ -1697,6 +1732,8 @@ void TVPExecuteStartupScript()
         catch (...)
         {
             TVPAddLog(TJS_N("[diag] startup script threw non-TJS exception"));
+            if (hxv4Active)
+                throw;
             if (!TVPIsExistentStorage(TJS_N("System/Initialize.tjs")))
             {
                 // 归档发现兜底：目录模式未解包（游戏打包在 *.xp3 内）时，

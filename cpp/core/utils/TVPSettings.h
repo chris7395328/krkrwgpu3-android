@@ -18,6 +18,8 @@ bool TVPGetCommandLine(const tjs_char* name, tTJSVariant* value = 0);
 void TVPSetCommandLine(const tjs_char* name, const ttstr& value);
 // sets command line to the specified value.
 // note that this function does not check any consistency or correctness of the value.
+ttstr TVPGetDiscoveredProjectExe();
+int TVPGetDiscoveredExeBits();
 // 
 // 全局配置
 struct TVPGlobalSettings

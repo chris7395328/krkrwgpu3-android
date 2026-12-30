@@ -8,6 +8,7 @@
 
 #include "krmovie.h"
 
+#include "TVPSettings.h"
 #include "tjsNativeLayer.h"
 #include "tjsNativeWindow.h"
 
@@ -239,6 +240,14 @@ tTJSNI_VideoOverlay::tTJSNI_VideoOverlay() : EventQueue(this, &tTJSNI_VideoOverl
     Layer1 = NULL;
     Layer2 = NULL;
     Mode = vomOverlay;
+    tTJSVariant vom;
+    if (TVPGetCommandLine(TJS_N("-vomstyle"), &vom))
+    {
+        ttstr s(vom);
+        s.ToLowerCase();
+        if (s == TJS_N("layer"))
+            Mode = vomLayer;
+    }
     Loop = false;
     IsPrepare = false;
     SegLoopStartFrame = -1;

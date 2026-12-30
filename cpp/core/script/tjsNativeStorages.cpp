@@ -7,6 +7,7 @@
 #include "TextStream.h"
 #include "PlatformFile.h" // TVPGetLocalFileListAt
 #include "tjsArray.h"     // TJSCreateArrayObject / tTJSArrayNI
+#include "Hxv4Runtime.h"
 
 #include <functional>
 #include <vector>
@@ -431,6 +432,50 @@ tTJSNativeClass* TVPCreateNativeClass_Storages()
     }
     TJS_END_NATIVE_STATIC_METHOD_DECL_OUTER(/*object to register*/ cls,
                                             /*func. name*/ selectFile)
+    //----------------------------------------------------------------------
+    TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ setDefaultPath)
+    {
+        if (numparams < 1)
+            return TJS_E_BADPARAMCOUNT;
+
+        TVPSetCurrentDirectory(*param[0]);
+        if (result)
+            result->Clear();
+
+        return TJS_S_OK;
+    }
+    TJS_END_NATIVE_STATIC_METHOD_DECL_OUTER(/*object to register*/ cls,
+                                            /*func. name*/ setDefaultPath)
+    //----------------------------------------------------------------------
+    TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ isExistentStorageNoSearchNoNormalize)
+    {
+        if (numparams < 1)
+            return TJS_E_BADPARAMCOUNT;
+
+        ttstr p = *param[0];
+        bool ok = TVPIsExistentStorageNoSearchNoNormalize(p);
+        if (!ok && Hxv4IsActive())
+        {
+            ttstr resolved;
+            ok = Hxv4ResolveProjectCaseInsensitive(p, resolved);
+        }
+        if (result)
+            *result = (tjs_int)ok;
+
+        return TJS_S_OK;
+    }
+    TJS_END_NATIVE_STATIC_METHOD_DECL_OUTER(/*object to register*/ cls,
+                                            /*func. name*/ isExistentStorageNoSearchNoNormalize)
+    //----------------------------------------------------------------------
+    TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ mountBRes)
+    {
+        // Safe stub for extrasig fallback path (signature checks are already bypassed).
+        if (result)
+            *result = (tjs_int)-1;
+        return TJS_S_OK;
+    }
+    TJS_END_NATIVE_STATIC_METHOD_DECL_OUTER(/*object to register*/ cls,
+                                            /*func. name*/ mountBRes)
     //----------------------------------------------------------------------
 
     return cls;

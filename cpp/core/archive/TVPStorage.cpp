@@ -24,6 +24,7 @@
 #include "PlatformFile.h"
 #include "Random.h"
 #include "XP3Archive.h"
+#include "Hxv4Runtime.h"
 #include "PlatformMutex.h"
 
 #include <algorithm>
@@ -843,13 +844,44 @@ struct tTVPClearAutoPathCacheCallback : public tTVPCompactEventCallbackIntf
 } static TVPClearAutoPathCacheCallback;
 static bool TVPClearAutoPathCacheCallbackInit = false;
 //---------------------------------------------------------------------------
+static bool TVPTryRouteHxv4AutoPath(const ttstr& name, bool mounting)
+{
+    if (!Hxv4HasAutoPathCallback())
+        return false;
+    const tjs_char* gt = TJS_strchr(name.c_str(), TVPArchiveDelimiter);
+    if (!gt)
+        return false;
+    ttstr arcPart(name.c_str(), static_cast<int>(gt - name.c_str()));
+    ttstr subPart(gt + 1);
+    tjs_char* p = subPart.Independ();
+    for (; p && *p; ++p)
+    {
+        if (*p == TJS_N('\\'))
+            *p = TJS_N('/');
+    }
+    if (!subPart.IsEmpty() && subPart.GetLastChar() != TJS_N('/'))
+        subPart += TJS_N('/');
+
+    if (!Hxv4IsArchiveEncrypted(arcPart))
+        return false;
+    Hxv4InvokeAutoPathCallback(arcPart, subPart, mounting);
+    return true;
+}
+//---------------------------------------------------------------------------
 void TVPAddAutoPath(const ttstr& name)
 {
-    tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
-
     tjs_char lastchar = name.GetLastChar();
     if (lastchar != TVPArchiveDelimiter && lastchar != TJS_N('/') && lastchar != TJS_N('\\'))
         TVPThrowExceptionMessage(TVPMissingPathDelimiterAtLast);
+
+    if (TVPTryRouteHxv4AutoPath(name, true))
+    {
+        tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
+        TVPClearAutoPathCache();
+        return;
+    }
+
+    tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
 
     ttstr normalized = TVPNormalizeStorageName(name);
 
@@ -863,11 +895,18 @@ void TVPAddAutoPath(const ttstr& name)
 //---------------------------------------------------------------------------
 void TVPRemoveAutoPath(const ttstr& name)
 {
-    tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
-
     tjs_char lastchar = name.GetLastChar();
     if (lastchar != TVPArchiveDelimiter && lastchar != TJS_N('/') && lastchar != TJS_N('\\'))
         TVPThrowExceptionMessage(TVPMissingPathDelimiterAtLast);
+
+    if (TVPTryRouteHxv4AutoPath(name, false))
+    {
+        tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
+        TVPClearAutoPathCache();
+        return;
+    }
+
+    tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
 
     ttstr normalized = TVPNormalizeStorageName(name);
 
@@ -1400,6 +1439,58 @@ ttstr TVPGetPlacedPath(const ttstr& name)
 #endif
         TVPAutoPathCache.Add(name, found);
         return found;
+    }
+
+    // Hashed Hxv4 compound archives cannot enumerate filenames in GetListAt,
+    // so TVPAutoPathTable never contains their entries. Probe registered compound auto-paths directly.
+    if (TJS_strchr(name.c_str(), TJS_N(':')) == nullptr &&
+        TJS_strchr(name.c_str(), TVPArchiveDelimiter) == nullptr)
+    {
+        const tjs_char* q = name.c_str();
+        while (q[0] == TJS_N('.') && (q[1] == TJS_N('/') || q[1] == TJS_N('\\')))
+            q += 2;
+        if (*q)
+        {
+            ttstr relQuery(q);
+            for (const ttstr& ap : TVPAutoPathList)
+            {
+                if (!Hxv4IsCompoundAutoPath(ap))
+                    continue;
+                ttstr candidate;
+                try
+                {
+                    candidate = TVPNormalizeStorageName(ap + relQuery);
+                }
+                catch (...)
+                {
+                    continue;
+                }
+                if (TVPIsExistentStorageNoSearchNoNormalize(candidate) &&
+                    TVPAutoPathEntryAllowed(name, candidate))
+                {
+                    TVPAutoPathCache.Add(name, candidate);
+                    return candidate;
+                }
+                if (candidate.GetLen() > 0 && storagename != relQuery)
+                {
+                    ttstr baseCand;
+                    try
+                    {
+                        baseCand = TVPNormalizeStorageName(ap + storagename);
+                    }
+                    catch (...)
+                    {
+                        continue;
+                    }
+                    if (TVPIsExistentStorageNoSearchNoNormalize(baseCand) &&
+                        TVPAutoPathEntryAllowed(name, baseCand))
+                    {
+                        TVPAutoPathCache.Add(name, baseCand);
+                        return baseCand;
+                    }
+                }
+            }
+        }
     }
 
     // not found

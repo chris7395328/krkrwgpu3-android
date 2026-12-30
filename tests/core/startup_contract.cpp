@@ -242,7 +242,15 @@ void RunIsolated(const char* name, const std::string& dir)
 
 int main()
 {
-    const std::string base = "/data/local/tmp/startup_contract_" +
+    const char* tmpRoot =
+#ifdef __ANDROID__
+        "/data/local/tmp";
+#else
+        std::getenv("TMPDIR");
+    if (!tmpRoot || !*tmpRoot)
+        tmpRoot = "/tmp";
+#endif
+    const std::string base = std::string(tmpRoot) + "/startup_contract_" +
                              std::to_string(static_cast<long long>(::getpid()));
     CHECK(::mkdir(base.c_str(), 0755) == 0 || errno == EEXIST);
     struct Case

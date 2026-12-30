@@ -386,7 +386,15 @@ void TestPackedProjectFolderAlias(const std::string& dir)
 
 int main()
 {
-    const std::string dir = "/data/local/tmp/archive_contract_" +
+    const char* tmpRoot =
+#ifdef __ANDROID__
+        "/data/local/tmp";
+#else
+        std::getenv("TMPDIR");
+    if (!tmpRoot || !*tmpRoot)
+        tmpRoot = "/tmp";
+#endif
+    const std::string dir = std::string(tmpRoot) + "/archive_contract_" +
                             std::to_string(static_cast<long long>(::getpid()));
     TVPCreateFolders(ttstr(dir));
     try

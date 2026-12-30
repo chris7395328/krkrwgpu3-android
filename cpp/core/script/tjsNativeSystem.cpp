@@ -13,6 +13,7 @@
 #include "Random.h"
 #include "PlatformView.h"
 #include "TVPSettings.h"
+#include "Hxv4Runtime.h"
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -378,11 +379,7 @@ TJS_DENY_NATIVE_PROP_SETTER
 TJS_END_NATIVE_STATIC_PROP_DECL(processorNum)
 //----------------------------------------------------------------------
 TJS_BEGIN_NATIVE_PROP_DECL(exeBits){TJS_BEGIN_NATIVE_PROP_GETTER{
-#ifdef TJS_64BIT_OS
-        * result = 64;
-#else
-        * result = 32;
-#endif
+* result = (tjs_int)(Hxv4IsActive() ? TVPGetDiscoveredExeBits() : 64);
 return TJS_S_OK;
 }
 TJS_END_NATIVE_PROP_GETTER
@@ -779,10 +776,13 @@ TJS_DENY_NATIVE_PROP_SETTER
 TJS_END_NATIVE_STATIC_PROP_DECL_OUTER(cls, dataPath)
 //----------------------------------------------------------------------
 TJS_BEGIN_NATIVE_PROP_DECL(exeName){
-    TJS_BEGIN_NATIVE_PROP_GETTER{static ttstr exename(TVPNormalizeStorageName(TVPNativeProjectData));
-*result = exename;
-return TJS_S_OK;
-}
+    TJS_BEGIN_NATIVE_PROP_GETTER{
+        ttstr exename = Hxv4IsActive() ? TVPGetDiscoveredProjectExe() : ttstr();
+        if (exename.IsEmpty())
+            exename = TVPNormalizeStorageName(TVPNativeProjectData);
+        *result = exename;
+        return TJS_S_OK;
+    }
 TJS_END_NATIVE_PROP_GETTER
 
 TJS_DENY_NATIVE_PROP_SETTER

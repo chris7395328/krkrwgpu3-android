@@ -31,10 +31,6 @@ REGISTER_EMPTY_PLUGIN(k2compat, k2compat);
 REGISTER_EMPTY_PLUGIN(kagexopt, kagexopt);
 
 #undef NCB_MODULE_NAME
-#define NCB_MODULE_NAME TJS_N("krkrsteam.dll")
-REGISTER_EMPTY_PLUGIN(krkrsteam, krkrsteam);
-
-#undef NCB_MODULE_NAME
 #define NCB_MODULE_NAME TJS_N("krmovie.dll")
 REGISTER_EMPTY_PLUGIN(krmovie, krmovie);
 
@@ -45,10 +41,6 @@ REGISTER_EMPTY_PLUGIN(kztouch, kztouch);
 #undef NCB_MODULE_NAME
 #define NCB_MODULE_NAME TJS_N("layerExSubImage.dll")
 REGISTER_EMPTY_PLUGIN(layerExSubImage, layerExSubImage);
-
-#undef NCB_MODULE_NAME
-#define NCB_MODULE_NAME TJS_N("dmmcloud.dll")
-REGISTER_EMPTY_PLUGIN(dmmcloud, dmmcloud);
 
 #undef NCB_MODULE_NAME
 #define NCB_MODULE_NAME TJS_N("libegl.dll")

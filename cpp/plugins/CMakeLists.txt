@@ -216,11 +216,23 @@ set(KRKRWGPU3_PLUGINS_SRC
     ${KRKRWGPU3_PLUGINS_PATH}/Kirikiroid2/LoadJPEG.cpp
     ${KRKRWGPU3_PLUGINS_PATH}/Kirikiroid2/LoadPNG.cpp
     ${KRKRWGPU3_PLUGINS_PATH}/Kirikiroid2/LoadWEBP.cpp
+    ${KRKRWGPU3_PLUGINS_PATH}/SteamDrawDevice.cpp
+    ${KRKRWGPU3_PLUGINS_PATH}/getLangName.cpp
+    ${KRKRWGPU3_PLUGINS_PATH}/wvdecoder.cpp
+    ${KRKRWGPU3_PLUGINS_PATH}/GlitchEffect.cpp
+    ${KRKRWGPU3_PLUGINS_PATH}/mojibake.cpp
+    ${KRKRWGPU3_PLUGINS_PATH}/krkrsteam.cpp
+    ${KRKRWGPU3_PLUGINS_PATH}/dmmcloud.cpp
     )
 
-if(ANDROID_ABI STREQUAL "arm64-v8a")
-    # Live2D Cubism Core 封装：仅 arm64-v8a（对应 third_party/CubismCore 预编译库）
+if(NOT DEFINED _kr_use_cubism)
+    message(FATAL_ERROR "_kr_use_cubism must be defined by cmake_main.txt")
+endif()
+if(_kr_use_cubism)
+    # Live2D Cubism Core 封装：仅 arm64-v8a 且 SDK 存在时编译
     list(APPEND KRKRWGPU3_PLUGINS_SRC ${KRKRWGPU3_PLUGINS_PATH}/live2d/live2d_core.cpp)
+else()
+    list(APPEND KRKRWGPU3_PLUGINS_SRC ${KRKRWGPU3_PLUGINS_PATH}/live2d/live2d_core_stub.cpp)
 endif()
 
 if(USE_FFMPEG)

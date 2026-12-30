@@ -1,4 +1,4 @@
-﻿#include "tjsCommHead.h"
+#include "tjsCommHead.h"
 #include "TVPSystem.h"
 
 #include "TVPScript.h"
@@ -1206,7 +1206,10 @@ void TVPBeforeSystemInit()
     }
     else if (TVPIsExistentStorageNoSearchNoNormalize(TVPProjectData))
     {
-        TVPProjectData += TVPArchiveDelimiter;
+        if (TVPCheckArchive(TVPNativeProjectData) != 0)
+            TVPProjectData += TVPArchiveDelimiter;
+        else
+            TVPProjectData = IncludeTrailingBackslash(TVPProjectDir);
     }
     TVPSetCurrentDirectory(TVPProjectData);
 

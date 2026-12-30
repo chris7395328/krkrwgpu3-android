@@ -636,6 +636,160 @@ tTJSBinaryStream* tTVPXP3Archive::CreateStreamByIndex(tjs_uint idx)
     return out;
 }
 //---------------------------------------------------------------------------
+tTJSBinaryStream* tTVPXP3Archive::CreateRawStreamByIndex(tjs_uint idx)
+{
+    if (idx >= ItemVector.size())
+        TVPThrowExceptionMessage(TVPReadError);
+
+    tArchiveItem& item = ItemVector[idx];
+    tTJSBinaryStream* stream = TVPGetCachedArchiveHandle(this, ArchiveName);
+    try
+    {
+        return new tTVPXP3ArchiveStream(this, idx, &(item.Segments), stream, item.OrgSize, true);
+    }
+    catch (...)
+    {
+        TVPReleaseCachedArchiveHandle(this, stream);
+        throw;
+    }
+}
+//---------------------------------------------------------------------------
+bool TVPReadXP3Hxv4Descriptor(tTJSBinaryStream* st, tTVPXP3Hxv4Descriptor& outDesc)
+{
+    outDesc = {};
+    if (!st)
+        return false;
+
+    const tjs_uint64 savedPos = st->GetPosition();
+    bool found = false;
+    try
+    {
+        tjs_uint64 offset = 0;
+        if (!TVPGetXP3ArchiveOffset(st, ttstr(), offset, false))
+        {
+            st->SetPosition(savedPos);
+            return false;
+        }
+        const tjs_uint64 fileSize = st->GetSize();
+        if (offset > fileSize || fileSize - offset < 19)
+        {
+            st->SetPosition(savedPos);
+            return false;
+        }
+
+        static const tjs_uint8 cn_Hxv4[4] = {'H', 'x', 'v', '4'};
+        st->SetPosition(11 + offset);
+
+        auto readLe16 = [](const tjs_uint8* p) -> uint16_t
+        { return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8); };
+        auto readLe32 = [](const tjs_uint8* p) -> uint32_t
+        {
+            return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                   (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+        };
+        auto readLe64 = [&](const tjs_uint8* p) -> uint64_t
+        { return static_cast<uint64_t>(readLe32(p)) | (static_cast<uint64_t>(readLe32(p + 4)) << 32); };
+
+        constexpr tjs_uint64 kMaxCumulativeUncompressed = 64u * 1024u * 1024u;
+        tjs_uint64 totalUncompressed = 0;
+        for (int iter = 0; iter < 64; ++iter)
+        {
+            const tjs_uint64 indexOfs = st->ReadI64LE();
+            if (indexOfs > fileSize - offset)
+                break;
+            const tjs_uint64 target = offset + indexOfs;
+            if (target >= fileSize)
+                break;
+            st->SetPosition(target);
+
+            tjs_uint8 indexFlag = 0;
+            if (st->Read(&indexFlag, 1) != 1)
+                break;
+
+            std::vector<tjs_uint8> indexData;
+            const tjs_uint8 method = indexFlag & TVP_XP3_INDEX_ENCODE_METHOD_MASK;
+            if (method == TVP_XP3_INDEX_ENCODE_ZLIB)
+            {
+                const tjs_uint64 compSize = st->ReadI64LE();
+                const tjs_uint64 origSize = st->ReadI64LE();
+                const tjs_uint64 curPos = st->GetPosition();
+                if (curPos > fileSize || compSize > kMaxCumulativeUncompressed ||
+                    origSize > kMaxCumulativeUncompressed - totalUncompressed ||
+                    compSize > fileSize - curPos)
+                    break;
+                if (origSize > 0)
+                {
+                    std::vector<tjs_uint8> comp(static_cast<size_t>(compSize));
+                    if (compSize > 0 && st->Read(comp.data(), static_cast<tjs_uint>(compSize)) != compSize)
+                        break;
+                    indexData.resize(static_cast<size_t>(origSize));
+                    uLongf destLen = static_cast<uLongf>(origSize);
+                    int rc = uncompress(indexData.data(), &destLen, comp.data(),
+                                        static_cast<uLong>(compSize));
+                    if (rc != Z_OK || destLen != static_cast<uLongf>(origSize))
+                        break;
+                    totalUncompressed += origSize;
+                }
+            }
+            else if (method == TVP_XP3_INDEX_ENCODE_RAW)
+            {
+                const tjs_uint64 origSize = st->ReadI64LE();
+                const tjs_uint64 curPos = st->GetPosition();
+                if (curPos > fileSize ||
+                    origSize > kMaxCumulativeUncompressed - totalUncompressed ||
+                    origSize > fileSize - curPos)
+                    break;
+                if (origSize > 0)
+                {
+                    indexData.resize(static_cast<size_t>(origSize));
+                    if (st->Read(indexData.data(), static_cast<tjs_uint>(origSize)) != origSize)
+                        break;
+                    totalUncompressed += origSize;
+                }
+            }
+            else
+            {
+                break;
+            }
+
+            size_t pos = 0;
+            while (pos + 12 <= indexData.size())
+            {
+                const bool isHxv4 = (memcmp(indexData.data() + pos, cn_Hxv4, 4) == 0);
+                const uint64_t chunkSize = readLe64(indexData.data() + pos + 4);
+                pos += 12;
+                if (chunkSize > indexData.size() - pos)
+                    break;
+                if (isHxv4 && chunkSize >= 14)
+                {
+                    const tjs_uint8* p = indexData.data() + pos;
+                    const uint64_t relOfs = readLe64(p);
+                    const uint32_t blobSize = readLe32(p + 8);
+                    const uint16_t flags = readLe16(p + 12);
+                    if (relOfs <= fileSize - offset && blobSize >= 21 &&
+                        blobSize <= fileSize - (offset + relOfs))
+                    {
+                        outDesc.Offset = offset + relOfs;
+                        outDesc.Size = blobSize;
+                        outDesc.Flags = flags;
+                        found = true;
+                        break;
+                    }
+                }
+                pos += static_cast<size_t>(chunkSize);
+            }
+            if (found || !(indexFlag & TVP_XP3_INDEX_CONTINUE))
+                break;
+        }
+    }
+    catch (...)
+    {
+        found = false;
+    }
+    st->SetPosition(savedPos);
+    return found;
+}
+//---------------------------------------------------------------------------
 bool tTVPXP3Archive::FindChunk(const tjs_uint8* data,
                                const tjs_uint8* name,
                                tjs_uint& start,
@@ -882,8 +1036,12 @@ tTVPXP3ArchiveStream::tTVPXP3ArchiveStream(tTVPXP3Archive* owner,
                                            tjs_int storageindex,
                                            std::vector<tTVPXP3ArchiveSegment>* segments,
                                            tTJSBinaryStream* stream,
-                                           tjs_uint64 orgsize)
+                                           tjs_uint64 orgsize,
+                                           bool bypassExtractionFilter)
 {
+    if (!owner || !segments || segments->empty())
+        TVPThrowExceptionMessage(TVPReadError);
+
     StorageIndex = storageindex;
     Segments = segments;
     SegmentData = NULL;
@@ -892,6 +1050,7 @@ tTVPXP3ArchiveStream::tTVPXP3ArchiveStream(tTVPXP3Archive* owner,
     SegmentPos = 0;
     SegmentRemain = CurSegment->OrgSize;
     SegmentOpened = false;
+    BypassExtractionFilter = bypassExtractionFilter;
     CurPos = 0;
 
     LastOpenedSegmentNum = -1;
@@ -1087,7 +1246,7 @@ tjs_uint tTVPXP3ArchiveStream::Read(void* buffer, tjs_uint read_size)
         }
 
         // execute filter (for encryption method)
-        if (TVPXP3ArchiveExtractionFilter)
+        if (!BypassExtractionFilter && TVPXP3ArchiveExtractionFilter)
         {
             tTVPXP3ExtractionFilterInfo info(CurPos, (tjs_uint8*)buffer + write_size, one_size,
                                              Owner->GetFileHash(StorageIndex),
