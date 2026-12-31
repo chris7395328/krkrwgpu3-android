@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <list>
 #include <map>
 #include <vector>
@@ -627,15 +628,23 @@ public:
     void setBackIndex(tjs_int v) { backIndex = v; }
 };
 
-inline const uint8_t* ComputeDirtyRectSource(const uint8_t* base,
-                                             tjs_int pitch,
-                                             tjs_int x0,
-                                             tjs_int y0)
+inline const std::uint8_t* ComputeDirtyRectSource(const std::uint8_t* base,
+                                                  tjs_int pitch,
+                                                  tjs_int x0,
+                                                  tjs_int y0)
 {
     if (!base || pitch <= 0 || x0 < 0 || y0 < 0)
         return nullptr;
-    return base + static_cast<size_t>(y0) * static_cast<size_t>(pitch) +
-           static_cast<size_t>(x0) * 4u;
+    const std::size_t pitchBytes = static_cast<std::size_t>(pitch);
+    const std::size_t row = static_cast<std::size_t>(y0);
+    const std::size_t maxSize = std::numeric_limits<std::size_t>::max();
+    if (row > maxSize / pitchBytes)
+        return nullptr;
+    const std::size_t rowOffset = row * pitchBytes;
+    const std::size_t col = static_cast<std::size_t>(x0);
+    if (col > (maxSize - rowOffset) / 4u)
+        return nullptr;
+    return base + rowOffset + col * 4u;
 }
 
 } // namespace drawdevice

@@ -1,4 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
+#include <cstddef>
+#include <cstdint>
 
 #include "DrawDeviceD3D/DrawDeviceD3D.h"
 #include "TVPScript.h"

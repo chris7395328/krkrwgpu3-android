@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 
 
 //---------------------------------------------------------------------------
@@ -181,9 +182,14 @@ void DrawDeviceD3D::NotifyLayerImageChange(iTVPLayerManager* manager)
 
 void DrawDeviceD3D::RequestInvalidation(const tTVPRect& rect)
 {
+    if (rect.is_empty())
+        return;
     tjs_int l = rect.left, t = rect.top, r = rect.right, b = rect.bottom;
-    r++;
-    b++;
+    const tjs_int maxCoord = std::numeric_limits<tjs_int>::max();
+    if (r < maxCoord)
+        r++;
+    if (b < maxCoord)
+        b++;
     for (auto& mi : Managers)
     {
         if (mi.Manager)
@@ -501,6 +507,14 @@ void DrawDeviceD3D::ComposeSingleOpaqueManager()
     tTVPLayerManager* lm = dynamic_cast<tTVPLayerManager*>(mgr);
     if (!lm)
         return;
+    // 从多层路径（HoldAlpha=false，alpha=0x00）切回单主图层路径时恢复不透明 alpha，
+    // 否则 Straight blend (c.rgb * c.a) 在 wgpu 上会输出全黑。
+    if (tTVPBaseTexture* existing = lm->GetDrawBuffer();
+        existing && !existing->HoldsAlpha() && existing->GetWidth() > 0 && existing->GetHeight() > 0)
+    {
+        existing->Fill(tTVPRect(0, 0, existing->GetWidth(), existing->GetHeight()), 0xFF000000u);
+        SingleOpaqueNeedsFullUpload = true;
+    }
     lm->SetHoldAlpha(true);
     tTVPBaseTexture* buf = lm->GetOrCreateDrawBuffer();
     if (!buf)
@@ -534,6 +548,12 @@ void DrawDeviceD3D::ComposeSingleOpaqueManager()
     if (!WindowTexture || SingleOpaqueNeedsFullUpload)
         mgr->RequestInvalidation(tTVPRect(0, 0, w, h));
     mgr->UpdateToDrawDevice();
+    // onPaint 回调可能同步重入 recreate() / RemoveLayerManager() / add(D3DLayer)。
+    if (!Backend || Managers.size() != 1 || !D3DLayers.empty() || Managers[0].Manager != mgr)
+    {
+        SingleOpaqueNeedsFullUpload = true;
+        return;
+    }
 
     tTVPDrawBufferUploadReason reason = dburNone;
     bool fullUpload = lm->ConsumeFullDrawBufferUpload(reason);
@@ -550,7 +570,10 @@ void DrawDeviceD3D::ComposeSingleOpaqueManager()
 
     const tjs_int tw = tex->GetWidth(), th = tex->GetHeight();
     if (tw <= 0 || th <= 0)
+    {
+        SingleOpaqueNeedsFullUpload = true;
         return;
+    }
     if (tw != w || th != h)
     {
         w = tw;
@@ -559,6 +582,7 @@ void DrawDeviceD3D::ComposeSingleOpaqueManager()
         fullUpload = true;
     }
 
+    void* const prevWindowTexture = WindowTexture;
     if (!WindowTexture)
     {
         WindowTexture = Backend->CreateWindowTexture(w, h);
@@ -572,6 +596,7 @@ void DrawDeviceD3D::ComposeSingleOpaqueManager()
         SingleOpaquePresentedByAlias = false;
         SingleOpaqueNeedsFullUpload = true;
     }
+    const bool createdWindowTexture = (WindowTexture != prevWindowTexture);
     if (SingleOpaqueNeedsFullUpload)
         fullUpload = true;
 
@@ -601,6 +626,7 @@ void DrawDeviceD3D::ComposeSingleOpaqueManager()
     {
         SingleOpaquePresentedByAlias = true;
         SingleOpaqueNeedsFullUpload = false;
+        krkrwgpu3::TVPRequestPresent();
         return;
     }
 
@@ -618,9 +644,10 @@ void DrawDeviceD3D::ComposeSingleOpaqueManager()
     tjs_int pitch = 0;
     const bool needFree = tex->GetTextureData(&data, pitch);
     bool updated = false;
-    if (data && pitch >= (int)w * 4)
+    if (data && pitch > 0 && w > 0 &&
+        static_cast<std::uint64_t>(pitch) >= static_cast<std::uint64_t>(w) * 4u)
     {
-        const uint8_t* srcPtr = ComputeDirtyRectSource(data, pitch, x0, y0);
+        const std::uint8_t* srcPtr = ComputeDirtyRectSource(data, pitch, x0, y0);
         if (srcPtr)
         {
             updated = Backend->UpdateWindowTexture(WindowTexture, srcPtr, (int)w, (int)h, pitch,
@@ -638,6 +665,8 @@ void DrawDeviceD3D::ComposeSingleOpaqueManager()
     }
     else
     {
+        if (createdWindowTexture)
+            windowLoan.Reset();
         SingleOpaqueNeedsFullUpload = true;
         mgr->RequestInvalidation(tTVPRect(0, 0, w, h));
     }
@@ -1111,9 +1140,9 @@ void DrawDeviceD3D::PresentToWindow()
 
     if (Managers.size() == 1 && D3DLayers.empty())
     {
-        if (!WindowTexture)
+        if (!WindowTexture || WindowTextureWidth <= 0 || WindowTextureHeight <= 0)
             return;
-        windowLoan.Bind(*spr, WindowTexture, Width, Height);
+        windowLoan.Bind(*spr, WindowTexture, WindowTextureWidth, WindowTextureHeight);
         return;
     }
 
@@ -1313,14 +1342,14 @@ void DrawDeviceD3D::recreate()
         if (WindowTexture)
         {
             Backend->DestroyWindowTexture(WindowTexture);
-            WindowTexture = nullptr;
         }
         if (CompositeTarget)
         {
             Backend->DestroyTarget(CompositeTarget);
-            CompositeTarget = nullptr;
         }
     }
+    WindowTexture = nullptr;
+    CompositeTarget = nullptr;
     WindowTextureWidth = 0;
     WindowTextureHeight = 0;
     SingleOpaqueNeedsFullUpload = true;
