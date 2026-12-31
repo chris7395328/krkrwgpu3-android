@@ -137,7 +137,7 @@ jobs:
           set -euo pipefail
           test -f libkrkrwgpu3.so && test -f SHA256SUMS && test -f runtime.md
           tag="native-arm64-${GITHUB_SHA:0:7}-${GITHUB_RUN_NUMBER}"
-          title="Android arm64-v8a native single library (Hxv4 + Kirikiri Z) · ${tag#native-arm64-}"
+          title="Android arm64-v8a native single library (PR #5 cxdec + Kirikiri Z) · ${tag#native-arm64-}"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
               libkrkrwgpu3.so SHA256SUMS runtime.md
