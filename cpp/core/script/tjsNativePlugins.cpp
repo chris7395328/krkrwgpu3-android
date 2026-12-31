@@ -3,7 +3,6 @@
 #include "TVPMsg.h"
 #include "tjsArray.h"
 #include "TVPPlugin.h"
-#include "Hxv4Runtime.h"
 
 //---------------------------------------------------------------------------
 // TVPCreateNativeClass_Plugins
@@ -31,23 +30,6 @@ tTJSNativeClass* TVPCreateNativeClass_Plugins()
     }
     TJS_END_NATIVE_STATIC_METHOD_DECL_OUTER(/*object to register*/ cls,
                                             /*func. name*/ link)
-    //----------------------------------------------------------------------
-    TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ linkZ)
-    {
-        if (numparams < 1)
-            return TJS_E_BADPARAMCOUNT;
-
-        ttstr name = *param[0];
-        if (!Hxv4HandleLinkZ(name))
-            TVPLoadPlugin(name);
-
-        if (result)
-            *result = (tjs_int)1;
-
-        return TJS_S_OK;
-    }
-    TJS_END_NATIVE_STATIC_METHOD_DECL_OUTER(/*object to register*/ cls,
-                                            /*func. name*/ linkZ)
     //----------------------------------------------------------------------
     TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ unlink)
     {

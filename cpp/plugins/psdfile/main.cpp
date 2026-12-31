@@ -206,24 +206,13 @@ static PSDStorage *psdStorage = 0;
 
 // 弱参照追加
 void PSD::addToStorage(const ttstr &filename) {
-    // 登録用ベース名を生成 (最後のパス区切りを探す)
+    // 登録用ベース名を生成
     const tjs_char *p = filename.c_str();
-    const tjs_char *q = nullptr;
-    for(const tjs_char *cur = p; cur && *cur; ++cur) {
-        if(*cur == '/' || *cur == '\\' || *cur == '>') {
-            q = cur;
-        }
-    }
-    if(q != nullptr) {
-        if(q[1] == '\0') {
-            return;
-        }
+    const tjs_char *q;
+    if((q = TJS_strchr(p, '/'))) {
         dname = ttstr(q + 1);
     } else {
         dname = filename;
-    }
-    if(dname.IsEmpty()) {
-        return;
     }
     // 小文字で正規化
     dname.ToLowerCase();

@@ -9463,6 +9463,9 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ beginTransition)
                 TVPThrowExceptionMessage(TVPSpecifyLayer);
         }
     }
+    if (!transsrc)
+        TVPThrowExceptionMessage(TVPSpecifyLayer);
+
     tTJSVariantClosure options(NULL, NULL);
     if (numparams >= 4 && param[3]->Type() != tvtVoid)
         options = param[3]->AsObjectClosureNoAddRef();

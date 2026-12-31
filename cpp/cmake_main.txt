@@ -2,31 +2,6 @@
 # 1.确定源文件
 #
 
-# Live2D Cubism Core mode (AUTO, ON, OFF)
-set(KR_ENABLE_CUBISM "AUTO" CACHE STRING "Live2D Cubism Core mode (AUTO, ON, OFF)")
-set(CUBISM_CORE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/CubismCore"
-    CACHE PATH "Cubism SDK for Native 5 r.5 Core directory")
-set(_cubism_lib "${CUBISM_CORE_ROOT}/lib/android/arm64-v8a/libLive2DCubismCore.a")
-set(_kr_use_cubism OFF)
-if(ANDROID_ABI STREQUAL "arm64-v8a")
-    if(KR_ENABLE_CUBISM STREQUAL "ON")
-        if(NOT EXISTS "${CUBISM_CORE_ROOT}/include/Live2DCubismCore.h" OR NOT EXISTS "${_cubism_lib}")
-            message(FATAL_ERROR "Missing Cubism Core. Set -DCUBISM_CORE_ROOT=<Core directory> (see third_party/CubismCore/README.md)")
-        endif()
-        set(_kr_use_cubism ON)
-    elseif(KR_ENABLE_CUBISM STREQUAL "AUTO")
-        if(EXISTS "${CUBISM_CORE_ROOT}/include/Live2DCubismCore.h" AND EXISTS "${_cubism_lib}")
-            set(_kr_use_cubism ON)
-        else()
-            message(STATUS "Cubism Core SDK not present; compiling Live2DModelCore stub")
-        endif()
-    elseif(NOT KR_ENABLE_CUBISM STREQUAL "OFF")
-        message(FATAL_ERROR "Invalid KR_ENABLE_CUBISM='${KR_ENABLE_CUBISM}' (expected AUTO, ON, or OFF)")
-    endif()
-elseif(KR_ENABLE_CUBISM STREQUAL "ON")
-    message(FATAL_ERROR "Cubism Core is only available for arm64-v8a")
-endif()
-
 include(${CMAKE_CURRENT_SOURCE_DIR}/cpp/core/CMakeLists.txt)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cpp/environ/CMakeLists.txt)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cpp/plugins/CMakeLists.txt)
@@ -145,8 +120,14 @@ endif()
 target_link_libraries(${PROJECT_NAME} PRIVATE android mediandk)
 # Android logcat (__android_log_print)
 target_link_libraries(${PROJECT_NAME} PRIVATE log)
-# Live2D Cubism Core（仅 arm64-v8a 且 SDK 存在时链接）
-if(_kr_use_cubism)
+# Live2D Cubism Core（仅 arm64-v8a 预编译）
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(CUBISM_CORE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third_party/CubismCore"
+        CACHE PATH "Cubism SDK for Native 5 r.5 Core directory")
+    set(_cubism_lib "${CUBISM_CORE_ROOT}/lib/android/arm64-v8a/libLive2DCubismCore.a")
+    if(NOT EXISTS "${CUBISM_CORE_ROOT}/include/Live2DCubismCore.h" OR NOT EXISTS "${_cubism_lib}")
+        message(FATAL_ERROR "Missing Cubism Core. Set -DCUBISM_CORE_ROOT=<Core directory> (see third_party/CubismCore/README.md)")
+    endif()
     target_include_directories(${PROJECT_NAME} PRIVATE "${CUBISM_CORE_ROOT}/include")
     target_link_libraries(${PROJECT_NAME} PRIVATE "${_cubism_lib}")
 endif()

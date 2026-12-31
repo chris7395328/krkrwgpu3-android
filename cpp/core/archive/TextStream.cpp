@@ -184,11 +184,7 @@ size_t TextStream_mbstowcs(tjs_wchar* pwcs, const tjs_char* s, size_t n)
     // never auto-cache a detection result into it, so this does NOT reintroduce
     // the old "first file locks all files" bug.
     if (mbtowc_for_text_stream)
-    {
-        size_t explicitRet = _TextStream_mbstowcs(mbtowc_for_text_stream, pwcs, s, n);
-        if (explicitRet != (size_t)-1)
-            return explicitRet;
-    }
+        return _TextStream_mbstowcs(mbtowc_for_text_stream, pwcs, s, n);
 
     // 未显式指定编码时，逐文件独立自动探测（无跨文件缓存）。
     // order: UTF-8 -> SJIS -> GBK (strict UTF-8 first, so valid UTF-8 is never

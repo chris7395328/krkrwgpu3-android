@@ -122,7 +122,6 @@ public:
     const ttstr& GetName() const { return ArchiveName; }
 
     tTJSBinaryStream* CreateStreamByIndex(tjs_uint idx);
-    tTJSBinaryStream* CreateRawStreamByIndex(tjs_uint idx);
 
 private:
     static bool FindChunk(const tjs_uint8* data,
@@ -133,14 +132,6 @@ private:
     static tjs_int32 ReadI32FromMem(const tjs_uint8* mem);
     static tjs_int64 ReadI64FromMem(const tjs_uint8* mem);
 };
-//---------------------------------------------------------------------------
-struct tTVPXP3Hxv4Descriptor
-{
-    tjs_uint64 Offset = 0;
-    tjs_uint32 Size = 0;
-    tjs_uint16 Flags = 0;
-};
-bool TVPReadXP3Hxv4Descriptor(tTJSBinaryStream* st, tTVPXP3Hxv4Descriptor& outDesc);
 //---------------------------------------------------------------------------
 
 extern tjs_uint TVPSegmentCacheLimit; // XP3 segment cache limit, in bytes.
@@ -175,7 +166,6 @@ class tTVPXP3ArchiveStream : public tTJSBinaryStream
     tTVPSegmentData* SegmentData; // uncompressed segment data
 
     bool SegmentOpened;
-    bool BypassExtractionFilter;
     tTJSVariant FilterContext;
 
 public:
@@ -183,8 +173,7 @@ public:
                          tjs_int storageindex,
                          std::vector<tTVPXP3ArchiveSegment>* segments,
                          tTJSBinaryStream* stream,
-                         tjs_uint64 orgsize,
-                         bool bypassExtractionFilter = false);
+                         tjs_uint64 orgsize);
     ~tTVPXP3ArchiveStream();
     tTJSVariant& GetFilterContext() { return FilterContext; }
 

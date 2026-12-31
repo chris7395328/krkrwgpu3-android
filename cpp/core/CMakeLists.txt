@@ -1,8 +1,6 @@
 set(KRKRWGPU3_CORE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cpp/core)
 
 set(KRKRWGPU3_CORE_SRC
-    ${KRKRWGPU3_CORE_PATH}/archive/Hxv4.cpp
-    ${KRKRWGPU3_CORE_PATH}/archive/Hxv4Runtime.cpp
     ${KRKRWGPU3_CORE_PATH}/archive/TextStream.cpp
     ${KRKRWGPU3_CORE_PATH}/archive/TVPArchive.cpp
     ${KRKRWGPU3_CORE_PATH}/archive/TVPStorage.cpp

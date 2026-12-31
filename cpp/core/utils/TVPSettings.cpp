@@ -11,201 +11,9 @@
 #include "Platform.h"
 #include "PlatformView.h"
 #include "PlatformFile.h"
-#include "Hxv4.h"
-#include "Hxv4Runtime.h"
-
-#include <sys/stat.h>
-#include <algorithm>
-#include <cctype>
 
 TVPGlobalSettings TVPSettings;
 static std::vector<ttstr> TVPProgramArguments;
-static ttstr TVPDiscoveredProjectExe;
-static int TVPDiscoveredExeBits =
-#ifdef TJS_64BIT_OS
-    64;
-#else
-    32;
-#endif
-
-ttstr TVPGetDiscoveredProjectExe()
-{
-    return TVPDiscoveredProjectExe;
-}
-
-int TVPGetDiscoveredExeBits()
-{
-    return TVPDiscoveredExeBits;
-}
-
-namespace
-{
-std::string SettingsToLowerAscii(std::string s)
-{
-    for (char& c : s)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
-bool SettingsEndsWithLower(const std::string& s, const std::string& suf)
-{
-    return s.size() >= suf.size() &&
-           SettingsToLowerAscii(s.substr(s.size() - suf.size())) == SettingsToLowerAscii(suf);
-}
-
-std::string SettingsStem(const std::string& filename)
-{
-    size_t dot = filename.rfind('.');
-    return dot == std::string::npos ? filename : filename.substr(0, dot);
-}
-
-bool SettingsIsAuxExe(const std::string& nameLower)
-{
-    static const char* const kSkip[] = {"unins", "setup", "config", "crash", "unitycrash",
-                                        "vc_redist", "directx"};
-    for (const char* tok : kSkip)
-    {
-        if (nameLower.find(tok) != std::string::npos)
-            return true;
-    }
-    return false;
-}
-
-bool SettingsIsValidOptionKey(const std::string& k)
-{
-    if (k.empty())
-        return false;
-    for (char ch : k)
-    {
-        if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'))
-            return false;
-    }
-    return true;
-}
-
-void SettingsApplyOptionPairs(const std::vector<krkr::hxv4::PeOptionPair>& pairs)
-{
-    for (const auto& opt : pairs)
-    {
-        const std::string k = SettingsToLowerAscii(opt.name);
-        if (!SettingsIsValidOptionKey(k) || k == "datapath" || k == "savedir" ||
-            k == "save-dir" || k == "render" || k == "arcdelim" || k == "startup")
-            continue;
-        const ttstr flag = ttstr(TJS_N("-")) + ttstr(k.c_str());
-        if (!TVPGetCommandLine(flag.c_str(), nullptr))
-            TVPSetCommandLine(flag.c_str(), ttstr(opt.value.c_str()));
-    }
-}
-
-void TVPDiscoverProjectExeAndOptions(const ttstr& explicitExeLocal)
-{
-    std::string dir = TVPNativeProjectDir.AsStdString();
-    if (dir.empty() || !TVPCheckExistentLocalFolder(TVPNativeProjectDir))
-        return;
-    if (dir.back() != '/' && dir.back() != '\\')
-        dir.push_back('/');
-
-    std::vector<std::string> exeFiles;
-    std::vector<std::string> cfFiles;
-    TVPListDir(dir,
-               [&](const std::string& name, int mode)
-               {
-                   if (mode & S_IFDIR)
-                       return;
-                   if (SettingsEndsWithLower(name, ".exe"))
-                       exeFiles.push_back(name);
-                   else if (SettingsEndsWithLower(name, ".cf"))
-                       cfFiles.push_back(name);
-               });
-
-    const std::string explicitName =
-        explicitExeLocal.IsEmpty() ? std::string()
-                                   : TVPExtractStorageName(explicitExeLocal).AsStdString();
-
-    std::sort(exeFiles.begin(), exeFiles.end(),
-              [&](const std::string& a, const std::string& b)
-              {
-                  auto rank = [&](const std::string& name)
-                  {
-                      const std::string lower = SettingsToLowerAscii(name);
-                      const bool notExplicit =
-                          explicitName.empty() || SettingsToLowerAscii(explicitName) != lower;
-                      const bool aux = SettingsIsAuxExe(lower);
-                      const std::string stemLower = SettingsToLowerAscii(SettingsStem(name));
-                      bool hasCf = false;
-                      for (const auto& cf : cfFiles)
-                      {
-                          if (SettingsToLowerAscii(SettingsStem(cf)) == stemLower)
-                          {
-                              hasCf = true;
-                              break;
-                          }
-                      }
-                      return std::make_tuple(notExplicit, aux, !hasCf, lower);
-                  };
-                  return rank(a) < rank(b);
-              });
-
-    std::string chosenStemLower;
-    std::vector<krkr::hxv4::PeOptionPair> chosenPeOptions;
-    if (!exeFiles.empty())
-    {
-        for (const auto& name : exeFiles)
-        {
-            const std::string full = dir + name;
-            krkr::hxv4::Bytes bytes;
-            if (!krkr::hxv4::ReadLocalFileBytes(full, bytes))
-                continue;
-            const auto pe = krkr::hxv4::InspectPeBytes(bytes.data(), bytes.size());
-            if (!pe.valid)
-                continue;
-            if (TVPDiscoveredProjectExe.IsEmpty())
-            {
-                TVPDiscoveredProjectExe = TVPNormalizeStorageName(ttstr(full.c_str()));
-                TVPDiscoveredExeBits = pe.exeBits;
-                chosenStemLower = SettingsToLowerAscii(SettingsStem(name));
-                chosenPeOptions =
-                    krkr::hxv4::ExtractPeEmbeddedOptions(bytes.data(), bytes.size());
-            }
-            if (Hxv4ProbeProjectExeBytes(ttstr(full.c_str()), TVPNativeProjectDir, bytes))
-            {
-                TVPDiscoveredProjectExe = TVPNormalizeStorageName(ttstr(full.c_str()));
-                TVPDiscoveredExeBits = pe.exeBits;
-                chosenStemLower = SettingsToLowerAscii(SettingsStem(name));
-                chosenPeOptions =
-                    krkr::hxv4::ExtractPeEmbeddedOptions(bytes.data(), bytes.size());
-                break;
-            }
-        }
-    }
-    if (!chosenPeOptions.empty())
-        SettingsApplyOptionPairs(chosenPeOptions);
-
-    // Read matching <stem>.cf (or sole *.cf in game dir) without overriding explicit CLI flags.
-    std::string cfPath;
-    if (!chosenStemLower.empty())
-    {
-        for (const auto& cf : cfFiles)
-        {
-            if (SettingsToLowerAscii(SettingsStem(cf)) == chosenStemLower)
-            {
-                cfPath = dir + cf;
-                break;
-            }
-        }
-    }
-    if (cfPath.empty() && cfFiles.size() == 1)
-        cfPath = dir + cfFiles.front();
-    if (!cfPath.empty())
-    {
-        krkr::hxv4::Bytes cfBytes;
-        if (krkr::hxv4::ReadLocalFileBytes(cfPath, cfBytes, 256u * 1024u))
-            SettingsApplyOptionPairs(
-                krkr::hxv4::ParseConfigOptionBytes(cfBytes.data(), cfBytes.size()));
-    }
-}
-} // namespace
-
 static void TVPDumpOptions()
 {
     std::vector<ttstr>::const_iterator i;
@@ -308,22 +116,12 @@ static void TVPInitProgramArguments(int tvp_argc, char* tvp_argv[])
 
 bool TVPParseArguments(int argc, char* argv[])
 {
-    TVPProgramArguments.clear();
-    TVPDiscoveredProjectExe.Clear();
-#ifdef TJS_64BIT_OS
-    TVPDiscoveredExeBits = 64;
-#else
-    TVPDiscoveredExeBits = 32;
-#endif
-    Hxv4Shutdown();
-
     // exeName
     TVPNativeExeName = argv[0];
     TVPNativeExeDir = TVPExtractStoragePath(TVPNativeExeName);
     TVPAddImportantLog(TVPFormatMessage("(info) Exe path : %1", TVPNativeExeName));
     TVPInitProgramArguments(argc, argv);
     // datas
-    ttstr explicitExeLocal;
     TVPNativeProjectData = argv[1];
     if (TVPCheckExistentLocalFolder(TVPNativeProjectData))
     {
@@ -334,18 +132,10 @@ bool TVPParseArguments(int argc, char* argv[])
         TVPNativeProjectDir = TVPExtractStoragePath(TVPNativeProjectData);
         // 直接传入非归档文件（如 startup.tjs）时：若它不是合法归档，
         // 则将其视为启动脚本、其所在目录作为项目目录，让引擎自行按文件名定位，
-        // 避免依赖外部传入精确的 xp3 路径。但 .exe 并非 TJS 启动脚本，仅记录为显式宿主 exe。
+        // 避免依赖外部传入精确的 xp3 路径
         if (TVPCheckArchive(TVPNativeProjectData) == 0)
         {
-            if (SettingsEndsWithLower(TVPNativeProjectData.AsStdString(), ".exe"))
-            {
-                explicitExeLocal = TVPNativeProjectData;
-                TVPStartupScriptName = TJS_N("startup.tjs");
-            }
-            else
-            {
-                TVPStartupScriptName = TVPExtractStorageName(TVPNativeProjectData);
-            }
+            TVPStartupScriptName = TVPExtractStorageName(TVPNativeProjectData);
         }
     }
     else
@@ -381,9 +171,6 @@ bool TVPParseArguments(int argc, char* argv[])
     }
     TVPNativeDataPath = TVPGetLocallyAccessibleName(TVPDataPath);
     TVPAddImportantLog(TVPFormatMessage("(info) Savedata path : %1", TVPDataPath));
-
-    // Discover sibling game .exe, embedded PE/cf options, and activate Hxv4 bres:// if present.
-    TVPDiscoverProjectExeAndOptions(explicitExeLocal);
 
     // set log output directory
     TVPSetLogLocation(TVPNativeDataPath);

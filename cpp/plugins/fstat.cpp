@@ -1,7 +1,6 @@
 #include "ncbind/ncbind.hpp"
 
 #include "TVPStorage.h"
-#include "Hxv4Runtime.h"
 #include "TVPPlugin.h"
 #include "Platform.h"
 #include "PlatformFile.h"
@@ -855,14 +854,7 @@ public:
      */
     static bool isExistentStorageNoSearchNoNormalize(ttstr filename)
     {
-        if (TVPIsExistentStorageNoSearchNoNormalize(filename))
-            return true;
-        if (Hxv4IsActive())
-        {
-            ttstr resolved;
-            return Hxv4ResolveProjectCaseInsensitive(filename, resolved);
-        }
-        return false;
+        return TVPIsExistentStorageNoSearchNoNormalize(filename);
     }
 
     /**

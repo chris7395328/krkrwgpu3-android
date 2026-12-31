@@ -90,94 +90,7 @@ static int convBlendMode(psd::BlendMode mode) {
     return ltPsNormal;
 }
 
-extern "C" int sjis_mbtowc(unsigned short *wc, const unsigned char *s);
-
 namespace {
-void appendUtf8Codepoint(std::string &out, uint32_t cp) {
-    if(cp < 0x80) {
-        out.push_back(static_cast<char>(cp));
-    } else if(cp < 0x800) {
-        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if(cp < 0x10000) {
-        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else {
-        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-}
-
-bool isValidUtf8(const std::string &s) {
-    const size_t n = s.size();
-    size_t i = 0;
-    while(i < n) {
-        const unsigned char b0 = static_cast<unsigned char>(s[i]);
-        if(b0 < 0x80) {
-            ++i;
-        } else if(b0 >= 0xC2 && b0 <= 0xDF) {
-            if(i + 1 >= n) return false;
-            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
-            if((b1 & 0xC0) != 0x80) return false;
-            i += 2;
-        } else if(b0 >= 0xE0 && b0 <= 0xEF) {
-            if(i + 2 >= n) return false;
-            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
-            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
-            if((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
-            if(b0 == 0xE0 && b1 < 0xA0) return false;
-            if(b0 == 0xED && b1 >= 0xA0) return false;
-            i += 3;
-        } else if(b0 >= 0xF0 && b0 <= 0xF4) {
-            if(i + 3 >= n) return false;
-            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
-            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
-            const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
-            if((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
-            if(b0 == 0xF0 && b1 < 0x90) return false;
-            if(b0 == 0xF4 && b1 >= 0x90) return false;
-            i += 4;
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
-
-std::string sjisOrUtf8ToUtf8(const std::string &s) {
-    if(s.empty() || isValidUtf8(s)) {
-        return s;
-    }
-    std::string out;
-    out.reserve(s.size() * 2);
-    size_t i = 0;
-    while(i < s.size()) {
-        const unsigned char b0 = static_cast<unsigned char>(s[i]);
-        if(b0 < 0x80) {
-            out.push_back(static_cast<char>(b0));
-            ++i;
-            continue;
-        }
-        unsigned char pair[2] = {
-            b0,
-            static_cast<unsigned char>(i + 1 < s.size() ? static_cast<unsigned char>(s[i + 1]) : 0)
-        };
-        unsigned short wc = 0;
-        const int consumed = sjis_mbtowc(&wc, pair);
-        if(consumed > 0 && i + static_cast<size_t>(consumed) <= s.size()) {
-            appendUtf8Codepoint(out, wc);
-            i += static_cast<size_t>(consumed);
-        } else {
-            appendUtf8Codepoint(out, 0xFFFD);
-            ++i;
-        }
-    }
-    return out;
-}
-
 /**
  * PSD の UTF-16 文字列(std::wstring)を UTF-8 の std::string に変換する
  */
@@ -193,7 +106,21 @@ std::string wideToUtf8(const std::wstring &str) {
                 ++i;
             }
         }
-        appendUtf8Codepoint(out, cp);
+        if(cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if(cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if(cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
     }
     return out;
 }
@@ -273,8 +200,6 @@ void PSD::clearData() {
     clearStream();
 }
 
-void PSD::clear() { clearData(); }
-
 /**
  * レイヤ番号が適切かどうか判定
  * @param no レイヤ番号
@@ -297,7 +222,7 @@ ttstr PSD::layname(psd::LayerInfo &lay) {
     if(!lay.layerNameUnicode.empty()) {
         ret = ttstr(wideToUtf8(lay.layerNameUnicode));
     } else {
-        ret = ttstr(sjisOrUtf8ToUtf8(lay.layerName));
+        ret = ttstr(lay.layerName);
     }
     return ret;
 }
@@ -788,7 +713,7 @@ bool PSD::CheckExistentStorage(const ttstr &filename, int *layerIdxRet) {
         ttstr pname, fname;
         // 最後の/を探す
         const tjs_char *q;
-        if((q = std::strrchr(p, '/'))) {
+        if((q = TJS_strchr(p, '/'))) {
             pname = ttstr(p, q - p + 1);
             fname = ttstr(q + 1);
         } else {
@@ -798,8 +723,8 @@ bool PSD::CheckExistentStorage(const ttstr &filename, int *layerIdxRet) {
         // 拡張子分離
         ttstr basename;
         p = fname.c_str();
-        // 最後の . を探す
-        if((q = std::strrchr(p, '.')) && q > p && (TJS_strcmp(q, BMPEXT) == 0)) {
+        // 最初の . を探す
+        if((q = TJS_strchr(p, '.')) && (TJS_strcmp(q, BMPEXT) == 0)) {
             basename = ttstr(p, q - p);
         } else {
             return false;
@@ -984,10 +909,8 @@ NCB_REGISTER_CLASS(PSD) {
     Variant(TJS_N("layer_type_folder"), (tjs_int64)psd::LAYER_TYPE_FOLDER);
     Variant(TJS_N("layer_type_adjust"), (tjs_int64)psd::LAYER_TYPE_ADJUST);
     Variant(TJS_N("layer_type_fill"), (tjs_int64)psd::LAYER_TYPE_FILL);
-    Variant(TJS_N("layer_type_text"), (tjs_int64)psd::LAYER_TYPE_TEXT);
 
     NCB_METHOD(load);
-    NCB_METHOD(clear);
 
 #define INTPROP(name) Property(TJS_N(#name), &Class::get_##name, 0)
 
