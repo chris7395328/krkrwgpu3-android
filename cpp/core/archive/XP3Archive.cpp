@@ -23,14 +23,65 @@
 #include "UtilStreams.h"
 #include "TVPArchive.h"
 #include "PlatformMutex.h"
+#include "CxdecBootstrap.h"
 #include "md5.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <map>
 #include <set>
+#include <string>
+#include <unordered_map>
 #include <vector>
 #include <zlib.h>
+
+namespace
+{
+// LookupHashes is called once per archive for the same logical name while
+// probing the Hxv4 project archives; cache the last computed candidates.
+struct tHxv4LookupMemo
+{
+    KrCxdecScheme* Scheme = nullptr;
+    std::string Name;
+    bool Found = false;
+    std::vector<Cxdec::LookupCandidate> Candidates;
+};
+thread_local tHxv4LookupMemo gHxv4LookupMemo;
+
+const std::vector<Cxdec::LookupCandidate>* LookupHashesCached(KrCxdecScheme* scheme,
+                                                              const std::string& name)
+{
+    tHxv4LookupMemo& memo = gHxv4LookupMemo;
+    if (memo.Scheme == scheme && memo.Name == name)
+        return memo.Found ? &memo.Candidates : nullptr;
+    memo.Scheme = scheme;
+    memo.Name = name;
+    memo.Found = Cxdec::Runtime::LookupHashes(scheme, name, memo.Candidates);
+    return memo.Found ? &memo.Candidates : nullptr;
+}
+
+// Hxv4 maps file names through the synthetic Unicode name derived from the
+// entry id: each 14-bit group becomes a BMP character starting at U+5000.
+std::string Hxv4SyntheticName(uint32_t hash)
+{
+    std::string out;
+    do
+    {
+        const uint32_t cp = (hash & 0x3fff) + 0x5000;
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+        hash >>= 14;
+    } while (hash != 0);
+    return out;
+}
+
+void CxdecLog(const std::string& msg)
+{
+    TVPAddLog(ttstr(msg));
+}
+} // namespace
 
 //---------------------------------------------------------------------------
 // archive filter related
@@ -250,6 +301,7 @@ void tTVPXP3Archive::Init(tTJSBinaryStream* st, tjs_int64 off, bool normalizeNam
     static const tjs_uint8 cn_adlr[] = {0x61 /*'a'*/, 0x64 /*'d'*/, 0x6c /*'l'*/, 0x72 /*'r'*/};
     static const tjs_uint8 cn_hnfn[] = {0x68 /*'h'*/, 0x6e /*'n'*/, 0x66 /*'f'*/, 0x6e /*'n'*/};
     static const tjs_uint8 cn_eliF[] = {'e', 'l', 'i', 'F'};
+    static const tjs_uint8 cn_Hxv4[] = {'H', 'x', 'v', '4'};
 
     TVPAddLog(
         TVPFormatMessage(TVPInfoTryingToReadXp3VirtualFileSystemInformationFrom, ArchiveName));
@@ -287,6 +339,14 @@ void tTVPXP3Archive::Init(tTJSBinaryStream* st, tjs_int64 off, bool normalizeNam
                                 "%s index_ofs=%llu (0x%llx)", ArchiveName.AsStdString().c_str(),
                                 (unsigned long long)index_ofs, (unsigned long long)index_ofs);
 #endif
+            // Hxv4 archives commonly store 0x17 in the normal index-offset field.
+            // The real index offset is the qword at archive offset 0x20 (the
+            // pointer block starts at 0x17 and its payload qword sits at +9).
+            if (index_ofs == 0x17)
+            {
+                st->SetPosition(offset + 0x20);
+                index_ofs = st->ReadI64LE();
+            }
             st->SetPosition(index_ofs + offset);
 
             // read index to memory
@@ -473,6 +533,22 @@ void tTVPXP3Archive::Init(tTJSBinaryStream* st, tjs_int64 off, bool normalizeNam
                 ch_elif_size = index_size - ch_elif_start;
             }
 
+            // Hxv4: an encrypted lookup table stored as a top-level index chunk
+            // (offset/size point into the archive file). Parse it greedily; the
+            // entry names are bound after all index blocks are read.
+            {
+                tjs_uint ch_hxv4_start = 0;
+                tjs_uint ch_hxv4_size = index_size;
+                while (FindChunk(indexdata, cn_Hxv4, ch_hxv4_start, ch_hxv4_size))
+                {
+                    HandleHxv4Chunk(st, offset, indexdata + ch_hxv4_start, ch_hxv4_size);
+                    ch_hxv4_start += ch_hxv4_size;
+                    if (ch_hxv4_start >= index_size)
+                        break;
+                    ch_hxv4_size = index_size - ch_hxv4_start;
+                }
+            }
+
             if (!(index_flag & TVP_XP3_INDEX_CONTINUE))
                 break; // continue reading index when the bit sets
         }
@@ -531,6 +607,8 @@ void tTVPXP3Archive::Init(tTJSBinaryStream* st, tjs_int64 off, bool normalizeNam
                     AddLookupAlias(digest, i);
             }
         }
+
+        BindHxv4Entries();
     }
     catch (...)
     {
@@ -578,7 +656,219 @@ tTVPXP3Archive::tTVPXP3Archive(const ttstr& name,
 //---------------------------------------------------------------------------
 tTVPXP3Archive::~tTVPXP3Archive()
 {
+    for (auto& item : ItemVector)
+    {
+        if (item.Hxv4Filter)
+        {
+            Cxdec::Runtime::FreeFilter(item.Hxv4Filter);
+            item.Hxv4Filter = nullptr;
+        }
+    }
+    // Hxv4Scheme is owned by CxdecBootstrap's process-wide cache.
+    Hxv4Scheme = nullptr;
     TVPFreeArchiveHandlePoolByPointer(this);
+}
+
+//---------------------------------------------------------------------------
+void tTVPXP3Archive::HandleHxv4Chunk(tTJSBinaryStream* st,
+                                     tjs_uint64 base_offset,
+                                     const tjs_uint8* chunk,
+                                     tjs_uint chunk_size)
+{
+    if (!Cxdec::Runtime::IsAvailable() || chunk == nullptr || chunk_size < 14)
+        return;
+    const tjs_int64 raw_offset = ReadI64FromMem(chunk);
+    const tjs_uint32 data_size = static_cast<tjs_uint32>(ReadI32FromMem(chunk + 8));
+    const tjs_uint16 flags = static_cast<tjs_uint16>(ReadI16FromMem(chunk + 12));
+    if (raw_offset < 0 || data_size > (512u * 1024u * 1024u))
+    {
+        CxdecLog("[cxdec] Hxv4 chunk has invalid descriptor");
+        return;
+    }
+    if (!Hxv4Scheme)
+    {
+        // Use the process-wide cached scheme so multiple archives in the same
+        // game share one EXE analysis / Argon2i derivation.
+        Hxv4Scheme = CxdecBootstrap::ProjectScheme();
+        if (!Hxv4Scheme)
+            return;
+    }
+
+    std::vector<uint8_t> blob(data_size);
+    const tjs_uint64 saved_pos = st->GetPosition();
+    try
+    {
+        st->SetPosition(base_offset + static_cast<tjs_uint64>(raw_offset));
+        if (data_size != 0)
+            st->ReadBuffer(blob.data(), data_size);
+        st->SetPosition(saved_pos);
+    }
+    catch (...)
+    {
+        try
+        {
+            st->SetPosition(saved_pos);
+        }
+        catch (...)
+        {
+        }
+        CxdecLog("[cxdec] Hxv4 table read failed");
+        return;
+    }
+    std::vector<Cxdec::HxRecord> records;
+    std::string err;
+    if (!Cxdec::Runtime::ReadIndex(Hxv4Scheme, blob.data(), blob.size(), flags, records, &err))
+    {
+        CxdecLog("[cxdec] Hxv4 table decrypt failed: " + err);
+        return;
+    }
+    Hxv4Pending.insert(Hxv4Pending.end(), records.begin(), records.end());
+}
+
+//---------------------------------------------------------------------------
+void tTVPXP3Archive::BindHxv4Entries()
+{
+    if (Hxv4Pending.empty())
+        return;
+
+    std::unordered_map<std::string, const Cxdec::HxRecord*> bySynthetic;
+    bySynthetic.reserve(Hxv4Pending.size());
+    for (const auto& rec : Hxv4Pending)
+    {
+        const std::string synth = Hxv4SyntheticName(static_cast<uint32_t>(rec.EntryId));
+        bySynthetic.emplace(synth, &rec);
+    }
+
+    tjs_uint bound = 0;
+    for (tjs_uint i = 0; i < ItemVector.size(); ++i)
+    {
+        tArchiveItem& item = ItemVector[i];
+        const auto found = bySynthetic.find(item.Name.AsStdString());
+        if (found == bySynthetic.end())
+            continue;
+        const Cxdec::HxRecord& rec = *found->second;
+        item.HasHxv4 = true;
+        item.Hxv4EntryId = rec.EntryId;
+        item.Hxv4Key = rec.Key;
+        item.Hxv4LocalFlag = rec.LocalFlag;
+        tHxv4LookupKey key{};
+        std::memcpy(key.PathHash, rec.PathHash, sizeof(key.PathHash));
+        std::memcpy(key.FileHash, rec.FileHash, sizeof(key.FileHash));
+        Hxv4Lookup[key] = i;
+        tHxv4FileKey fileKey{};
+        std::memcpy(fileKey.Bytes, rec.FileHash, sizeof(fileKey.Bytes));
+        auto fileIt = Hxv4ByFileHash.find(fileKey);
+        if (fileIt == Hxv4ByFileHash.end())
+        {
+            tHxv4FileBucket bucket{};
+            bucket.Index = i;
+            std::memcpy(bucket.PathHash, rec.PathHash, sizeof(bucket.PathHash));
+            Hxv4ByFileHash.emplace(fileKey, bucket);
+        }
+        else if (std::memcmp(rec.PathHash, fileIt->second.PathHash, sizeof(rec.PathHash)) < 0)
+        {
+            fileIt->second.Index = i;
+            std::memcpy(fileIt->second.PathHash, rec.PathHash, sizeof(rec.PathHash));
+        }
+        ++bound;
+    }
+    Hxv4Pending.clear();
+    if (bound != 0)
+    {
+        HasHxv4 = true;
+        CxdecLog("[cxdec] Hxv4 table bound " + std::to_string(bound) + " entries");
+    }
+    else
+    {
+        Hxv4Lookup.clear();
+        Hxv4ByFileHash.clear();
+    }
+}
+
+//---------------------------------------------------------------------------
+void tTVPXP3Archive::ApplyHxv4Filter(tjs_uint index,
+                                     tjs_uint64 offset,
+                                     void* buffer,
+                                     tjs_uint size)
+{
+    if (index >= ItemVector.size())
+        return;
+    tArchiveItem& item = ItemVector[index];
+    if (!item.HasHxv4 || item.Hxv4FilterFailed || buffer == nullptr || size == 0)
+        return;
+    std::lock_guard<std::mutex> lock(Hxv4Mutex);
+    if (!item.Hxv4Filter)
+    {
+        if (!Hxv4Scheme)
+        {
+            item.Hxv4FilterFailed = true;
+            return;
+        }
+        std::string err;
+        item.Hxv4Filter = Cxdec::Runtime::CreateFilter(
+            Hxv4Scheme, item.Hxv4EntryId, item.Hxv4Key, item.Hxv4LocalFlag, &err);
+        if (!item.Hxv4Filter)
+        {
+            item.Hxv4FilterFailed = true;
+            CxdecLog("[cxdec] Hxv4 filter derivation failed: " + err);
+            return;
+        }
+    }
+    Cxdec::Runtime::ApplyFilter(item.Hxv4Filter, offset, buffer, size);
+}
+
+//---------------------------------------------------------------------------
+bool tTVPXP3Archive::ResolveIndex(const ttstr& name, tjs_uint& index)
+{
+    // Hxv4 logical names must resolve through the hash table before literal
+    // index names: data.xp3 can contain a plaintext decoy entry named
+    // "startup.tjs" alongside the real encrypted hash-addressed entry.
+    if (HasHxv4 && !Hxv4Lookup.empty() && ResolveExtraIndex(name, index))
+        return true;
+    return tTVPArchive::ResolveIndex(name, index);
+}
+
+//---------------------------------------------------------------------------
+bool tTVPXP3Archive::ResolveExtraIndex(const ttstr& name, tjs_uint& index)
+{
+    if (Hxv4Lookup.empty() || !Hxv4Scheme)
+        return false;
+    ttstr normalized(name);
+    NormalizeInArchiveStorageName(normalized);
+    const std::string nm = normalized.AsStdString();
+    if (nm.empty())
+        return false;
+    const std::vector<Cxdec::LookupCandidate>* candidates = LookupHashesCached(Hxv4Scheme, nm);
+    if (!candidates || candidates->empty())
+        return false;
+    for (const auto& candidate : *candidates)
+    {
+        tHxv4LookupKey key{};
+        std::memcpy(key.PathHash, candidate.PathHash, sizeof(key.PathHash));
+        std::memcpy(key.FileHash, candidate.FileHash, sizeof(key.FileHash));
+        const auto found = Hxv4Lookup.find(key);
+        if (found != Hxv4Lookup.end())
+        {
+            index = found->second;
+            return true;
+        }
+    }
+    // KiriKiri's auto-path search resolves a bare base name against files in
+    // archive subdirectories (e.g. main/Config.tjs). Hxv4 entries hide their
+    // logical directory in pathHash, so match the filename hash across this
+    // archive when the lookup has no directory component.
+    if (nm.find('/') == std::string::npos)
+    {
+        tHxv4FileKey fileKey{};
+        std::memcpy(fileKey.Bytes, candidates->front().FileHash, sizeof(fileKey.Bytes));
+        const auto found = Hxv4ByFileHash.find(fileKey);
+        if (found != Hxv4ByFileHash.end())
+        {
+            index = found->second.Index;
+            return true;
+        }
+    }
+    return false;
 }
 
 tTVPArchive* tTVPXP3Archive::Create(const ttstr& name, tTJSBinaryStream* st, bool normalizeFileName)
@@ -1085,6 +1375,12 @@ tjs_uint tTVPXP3ArchiveStream::Read(void* buffer, tjs_uint read_size)
             // read directly from stream
             Stream->ReadBuffer((tjs_uint8*)buffer + write_size, one_size);
         }
+
+        // Hxv4 content filters, applied to the decompressed stream at its
+        // logical offset.
+        if (Owner->HasHxv4)
+            Owner->ApplyHxv4Filter(StorageIndex, CurPos, (tjs_uint8*)buffer + write_size,
+                                   one_size);
 
         // execute filter (for encryption method)
         if (TVPXP3ArchiveExtractionFilter)

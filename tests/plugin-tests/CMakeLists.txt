@@ -6,12 +6,20 @@ set(PLUGIN_TEST_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/save_compat.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/alphamovie-dll.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/psbfile-dll.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/textrender-dll.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/cxdec_compat_plugins.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/layerExAlpha-dll.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/json-dll.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/motionplayer-ttstr-hash-test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/motionplayer-dll.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/textrender-parse.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/wgpu_presenter_test.cpp)
+    ${CMAKE_CURRENT_SOURCE_DIR}/wgpu_presenter_test.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/toml-dll.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/packinone-dll.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/msdfrender-dll.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/wfBasicEffect-dll.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/k2compat-dll.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/lllj-compat-plugins-dll.cpp)
 
 add_executable(plugin_tests
     $<TARGET_OBJECTS:krkrwgpu3_macos_core>
@@ -27,7 +35,8 @@ target_include_directories(plugin_tests PRIVATE
 
 target_compile_definitions(plugin_tests PRIVATE
     ${MACOS_COMPILE_DEFINITIONS}
-    TEST_FILES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/files")
+    TEST_FILES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/files"
+    KR_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # The reference math tests assert separate FMUL/FADD rounding; keep test-side
 # inline helpers reference-faithful on arm64 clang.
 target_compile_options(plugin_tests PRIVATE -ffp-contract=off)

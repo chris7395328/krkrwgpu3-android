@@ -1,6 +1,8 @@
 set(KRKRWGPU3_CORE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cpp/core)
 
 set(KRKRWGPU3_CORE_SRC
+    ${KRKRWGPU3_CORE_PATH}/archive/CxdecBootstrap.cpp
+    ${KRKRWGPU3_CORE_PATH}/archive/CxdecRuntime.cpp
     ${KRKRWGPU3_CORE_PATH}/archive/TextStream.cpp
     ${KRKRWGPU3_CORE_PATH}/archive/TVPArchive.cpp
     ${KRKRWGPU3_CORE_PATH}/archive/TVPStorage.cpp
@@ -49,6 +51,7 @@ set(KRKRWGPU3_CORE_SRC
     ${KRKRWGPU3_CORE_PATH}/render/TVPCompositor.cpp
     ${KRKRWGPU3_CORE_PATH}/script/tjsNativeAsyncTrigger.cpp
     ${KRKRWGPU3_CORE_PATH}/script/tjsNativeBasicDrawDevice.cpp
+    ${KRKRWGPU3_CORE_PATH}/script/tjsNativeNullDrawDevice.cpp
     ${KRKRWGPU3_CORE_PATH}/script/tjsNativeBitmap.cpp
     ${KRKRWGPU3_CORE_PATH}/script/tjsNativeBitmapLayerTreeOwner.cpp
     ${KRKRWGPU3_CORE_PATH}/script/tjsNativeCDDASoundBuffer.cpp
