@@ -8,6 +8,7 @@
 #include "../motionplayer/BackendTexture2D.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 
 //---------------------------------------------------------------------------
@@ -85,6 +86,11 @@ DrawDeviceD3D::~DrawDeviceD3D()
         if (ScratchTexture)
             Backend->DestroyTexture(ScratchTexture);
     }
+    WindowTexture = nullptr;
+    WindowTextureWidth = 0;
+    WindowTextureHeight = 0;
+    SingleOpaqueNeedsFullUpload = true;
+    SingleOpaquePresentedByAlias = false;
     for (auto& kv : Modules)
         delete kv.second;
     Modules.clear();
@@ -131,6 +137,8 @@ void DrawDeviceD3D::AddLayerManager(iTVPLayerManager* manager)
     manager->AddRef();
     manager->SetDesiredLayerType(ltOpaque);
     Managers.push_back(info);
+    SingleOpaqueNeedsFullUpload = true;
+    SingleOpaquePresentedByAlias = false;
 }
 
 void DrawDeviceD3D::RemoveLayerManager(iTVPLayerManager* manager)
@@ -147,6 +155,8 @@ void DrawDeviceD3D::RemoveLayerManager(iTVPLayerManager* manager)
             break;
         }
     }
+    SingleOpaqueNeedsFullUpload = true;
+    SingleOpaquePresentedByAlias = false;
 }
 
 void DrawDeviceD3D::GetSrcSize(tjs_int& w, tjs_int& h)
@@ -167,6 +177,18 @@ void DrawDeviceD3D::NotifyLayerImageChange(iTVPLayerManager* manager)
     // 否则 UpdateContent 不会触发，画面不会刷新
     if (Window)
         Window->RequestUpdate();
+}
+
+void DrawDeviceD3D::RequestInvalidation(const tTVPRect& rect)
+{
+    tjs_int l = rect.left, t = rect.top, r = rect.right, b = rect.bottom;
+    r++;
+    b++;
+    for (auto& mi : Managers)
+    {
+        if (mi.Manager)
+            mi.Manager->RequestInvalidation(tTVPRect(l, t, r, b));
+    }
 }
 
 void DrawDeviceD3D::OnClick(tjs_int x, tjs_int y)
@@ -487,68 +509,138 @@ void DrawDeviceD3D::ComposeSingleOpaqueManager()
     if (w <= 0 || h <= 0)
         return;
 
-    if (Width != w || Height != h)
-    {
-        Width = w;
-        Height = h;
-        if (WindowTexture)
+    auto resetWindowTextureIfNeeded = [&](tjs_int targetW, tjs_int targetH) {
+        if (Width != targetW || Height != targetH ||
+            (WindowTexture &&
+             (WindowTextureWidth != targetW || WindowTextureHeight != targetH)))
         {
-            windowLoan.Reset();
-            Backend->DestroyWindowTexture(WindowTexture);
-            WindowTexture = nullptr;
+            Width = targetW;
+            Height = targetH;
+            if (WindowTexture)
+            {
+                windowLoan.Reset();
+                Backend->DestroyWindowTexture(WindowTexture);
+                WindowTexture = nullptr;
+            }
+            WindowTextureWidth = 0;
+            WindowTextureHeight = 0;
+            SingleOpaquePresentedByAlias = false;
+            SingleOpaqueNeedsFullUpload = true;
         }
-    }
-    // 首次创建（或尺寸变化重建）时完整失效一次；之后只处理图层自身脏区。
-    if (!WindowTexture)
+    };
+
+    resetWindowTextureIfNeeded(w, h);
+    // 首次创建、尺寸变化或从其他路径切回时完整失效一次；之后只处理图层自身脏区。
+    if (!WindowTexture || SingleOpaqueNeedsFullUpload)
         mgr->RequestInvalidation(tTVPRect(0, 0, w, h));
     mgr->UpdateToDrawDevice();
 
-    bool fullUpload = false;
     tTVPDrawBufferUploadReason reason = dburNone;
-    fullUpload = lm->ConsumeFullDrawBufferUpload(reason);
+    bool fullUpload = lm->ConsumeFullDrawBufferUpload(reason);
     tTVPRect dirtyRect;
     bool hasDirty = lm->ConsumeDrawBufferUpdateRect(dirtyRect);
+
+    buf = lm->GetDrawBuffer();
+    iTVPTexture2D* tex = buf ? buf->GetTexture() : nullptr;
+    if (!tex)
+    {
+        SingleOpaqueNeedsFullUpload = true;
+        return;
+    }
+
+    const tjs_int tw = tex->GetWidth(), th = tex->GetHeight();
+    if (tw <= 0 || th <= 0)
+        return;
+    if (tw != w || th != h)
+    {
+        w = tw;
+        h = th;
+        resetWindowTextureIfNeeded(w, h);
+        fullUpload = true;
+    }
 
     if (!WindowTexture)
     {
         WindowTexture = Backend->CreateWindowTexture(w, h);
         if (!WindowTexture)
+        {
+            SingleOpaqueNeedsFullUpload = true;
             return;
+        }
+        WindowTextureWidth = w;
+        WindowTextureHeight = h;
+        SingleOpaquePresentedByAlias = false;
+        SingleOpaqueNeedsFullUpload = true;
+    }
+    if (SingleOpaqueNeedsFullUpload)
         fullUpload = true;
+
+    // 先绑定窗口纹理借用，既供 CopyTexture 查询别名槽位，也避免 waitVSync=true 跳过 Show() 时未绑定。
+    TVPSprite* spr = krkrwgpu3::KRKR_Get_Current_Sprite();
+    if (spr)
+        windowLoan.Bind(*spr, WindowTexture, w, h);
+
+    if (!fullUpload && !hasDirty)
+        return;
+
+    int x0 = 0, y0 = 0, x1 = (int)w, y1 = (int)h;
+    if (!fullUpload)
+    {
+        x0 = std::max(0, (int)dirtyRect.left);
+        y0 = std::max(0, (int)dirtyRect.top);
+        x1 = std::min((int)w, (int)dirtyRect.right);
+        y1 = std::min((int)h, (int)dirtyRect.bottom);
+        if (x1 <= x0 || y1 <= y0)
+            return;
     }
 
-    iTVPTexture2D* tex = buf->GetTexture();
-    if (!tex)
+    // wgpu 路径优先零拷贝 GPU 纹理别名直连，避免同步 GPU->CPU 回读与局部重传。
+    const uintptr_t nativeTexture = tex->GetNativeHandle();
+    if (spr && nativeTexture != 0 &&
+        Backend->CopyTexture(spr, nativeTexture, (int)w, (int)h, x0, y0, x1 - x0, y1 - y0))
+    {
+        SingleOpaquePresentedByAlias = true;
+        SingleOpaqueNeedsFullUpload = false;
         return;
+    }
+
+    // 从 GPU 别名回退至 CPU 上传时，窗口纹理底层可能缺少近期画面，必须整帧补传。
+    if (SingleOpaquePresentedByAlias)
+    {
+        fullUpload = true;
+        x0 = 0;
+        y0 = 0;
+        x1 = (int)w;
+        y1 = (int)h;
+    }
+
     tjs_uint8* data = nullptr;
     tjs_int pitch = 0;
-    tex->GetTextureData(&data, pitch);
-    if (!data || pitch <= 0)
-        return;
-
+    const bool needFree = tex->GetTextureData(&data, pitch);
     bool updated = false;
-    if (fullUpload)
+    if (data && pitch >= (int)w * 4)
     {
-        updated = Backend->UpdateWindowTexture(WindowTexture, data, w, h, pitch, 0, 0, w, h);
-        if (!updated)
-            mgr->RequestInvalidation(tTVPRect(0, 0, w, h));
-    }
-    else if (hasDirty)
-    {
-        const int x0 = std::max(0, (int)dirtyRect.left);
-        const int y0 = std::max(0, (int)dirtyRect.top);
-        const int x1 = std::min((int)w, (int)dirtyRect.right);
-        const int y1 = std::min((int)h, (int)dirtyRect.bottom);
-        if (x1 > x0 && y1 > y0)
+        const uint8_t* srcPtr = ComputeDirtyRectSource(data, pitch, x0, y0);
+        if (srcPtr)
         {
-            updated = Backend->UpdateWindowTexture(WindowTexture, data, w, h, pitch, x0, y0,
-                                                   x1 - x0, y1 - y0);
-            if (!updated)
-                mgr->RequestInvalidation(tTVPRect(x0, y0, x1, y1));
+            updated = Backend->UpdateWindowTexture(WindowTexture, srcPtr, (int)w, (int)h, pitch,
+                                                   x0, y0, x1 - x0, y1 - y0);
         }
     }
+    if (needFree && data)
+        std::free(data);
+
     if (updated)
+    {
+        SingleOpaquePresentedByAlias = false;
+        SingleOpaqueNeedsFullUpload = false;
         krkrwgpu3::TVPRequestPresent();
+    }
+    else
+    {
+        SingleOpaqueNeedsFullUpload = true;
+        mgr->RequestInvalidation(tTVPRect(0, 0, w, h));
+    }
 }
 
 // 绘制单个 D3D 层（Back/Front 平面共用）。
@@ -656,6 +748,8 @@ void DrawDeviceD3D::RenderFrame()
 
     if (IsBlank())
     {
+        SingleOpaqueNeedsFullUpload = true;
+        SingleOpaquePresentedByAlias = false;
         if (CompositeTarget)
         {
             Backend->SetTarget(CompositeTarget);
@@ -670,6 +764,9 @@ void DrawDeviceD3D::RenderFrame()
         ComposeSingleOpaqueManager();
         return;
     }
+
+    SingleOpaqueNeedsFullUpload = true;
+    SingleOpaquePresentedByAlias = false;
 
     // 合成目标（虚拟屏幕尺寸）；primary 尺寸变化时重建
     if (!CompositeTarget || CompositeTargetWidth != Width || CompositeTargetHeight != Height)
@@ -998,6 +1095,8 @@ void DrawDeviceD3D::PresentToWindow()
 {
     if (IsBlank())
     {
+        SingleOpaqueNeedsFullUpload = true;
+        SingleOpaquePresentedByAlias = false;
         windowLoan.Reset();
         return;
     }
@@ -1023,10 +1122,24 @@ void DrawDeviceD3D::PresentToWindow()
     if (NeedsWindowUpload())
     {
         // 软件后端：回读合成目标 → SDL 纹理上屏（SW 保底路径）
-        if (!WindowTexture)
+        if (!WindowTexture || WindowTextureWidth != Width || WindowTextureHeight != Height)
+        {
+            if (WindowTexture)
+            {
+                windowLoan.Reset();
+                Backend->DestroyWindowTexture(WindowTexture);
+                WindowTexture = nullptr;
+            }
+            WindowTextureWidth = 0;
+            WindowTextureHeight = 0;
+            SingleOpaqueNeedsFullUpload = true;
+            SingleOpaquePresentedByAlias = false;
             WindowTexture = Backend->CreateWindowTexture(Width, Height);
-        if (!WindowTexture)
-            return;
+            if (!WindowTexture)
+                return;
+            WindowTextureWidth = Width;
+            WindowTextureHeight = Height;
+        }
         if (!Backend->Capabilities().cpuTarget)
             return;
         int pitch = 0;
@@ -1208,6 +1321,10 @@ void DrawDeviceD3D::recreate()
             CompositeTarget = nullptr;
         }
     }
+    WindowTextureWidth = 0;
+    WindowTextureHeight = 0;
+    SingleOpaqueNeedsFullUpload = true;
+    SingleOpaquePresentedByAlias = false;
     Backend = krkrwgpu3::TVPGetRenderBackend();
     CompositeTargetWidth = 0;
     CompositeTargetHeight = 0;

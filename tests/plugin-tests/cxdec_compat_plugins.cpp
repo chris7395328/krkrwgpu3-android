@@ -291,3 +291,31 @@ TEST_CASE("WIN32Dialog.messageBox supports Win32 hwnd and legacy signatures",
                                  tTJSVariant(TJS_N("cap")),
                                  tTJSVariant(static_cast<tjs_int>(4))}) == 0);
 }
+
+TEST_CASE("DrawDeviceD3D ComputeDirtyRectSource computes exact RGBA8 row offsets",
+          "[drawdeviced3d][dirty-rect]")
+{
+    uint8_t buf[64] = {};
+    for (size_t i = 0; i < sizeof(buf); ++i)
+        buf[i] = static_cast<uint8_t>(i);
+
+    REQUIRE(drawdevice::ComputeDirtyRectSource(buf, 20, 0, 0) == buf);
+    REQUIRE(drawdevice::ComputeDirtyRectSource(buf, 20, 2, 1) == buf + 28);
+    REQUIRE(*drawdevice::ComputeDirtyRectSource(buf, 20, 2, 1) == 28);
+    REQUIRE(drawdevice::ComputeDirtyRectSource(nullptr, 20, 0, 0) == nullptr);
+    REQUIRE(drawdevice::ComputeDirtyRectSource(buf, 0, 0, 0) == nullptr);
+    REQUIRE(drawdevice::ComputeDirtyRectSource(buf, -4, 0, 0) == nullptr);
+    REQUIRE(drawdevice::ComputeDirtyRectSource(buf, 20, -1, 0) == nullptr);
+    REQUIRE(drawdevice::ComputeDirtyRectSource(buf, 20, 0, -1) == nullptr);
+
+    EnsureModuleLoaded(TJS_N("SteamDrawDevice.dll"));
+    EnsureModuleLoaded(TJS_N("DrawDeviceD2D.dll"));
+    auto dualZ = CreateGlobalClassInstance(TJS_N("DualDrawDevice_Z"));
+    auto* dualDev = drawdevice::GetDrawDeviceInstance(dualZ.get());
+    REQUIRE(dualDev != nullptr);
+    dualDev->RequestInvalidation(tTVPRect(1, 2, 10, 20));
+    auto d2d = CreateGlobalClassInstance(TJS_N("DrawDeviceD2D"));
+    auto* d2dDev = drawdevice::GetDrawDeviceInstance(d2d.get());
+    REQUIRE(d2dDev != nullptr);
+    d2dDev->RequestInvalidation(tTVPRect(0, 0, 4, 4));
+}

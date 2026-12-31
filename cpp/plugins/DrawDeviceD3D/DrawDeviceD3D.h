@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <list>
 #include <map>
@@ -182,6 +183,9 @@ class DrawDeviceD3D : public iTVPDrawDevice
     tjs_int CompositeTargetWidth = 0, CompositeTargetHeight = 0;
     WindowTextureLoan windowLoan;
     void* WindowTexture = nullptr;        // 窗口贴图（SW 后端用 SDL 纹理；GPU 后端为 CompositeTarget）
+    tjs_int WindowTextureWidth = 0, WindowTextureHeight = 0;
+    bool SingleOpaqueNeedsFullUpload = true;
+    bool SingleOpaquePresentedByAlias = false;
     void* PrevCompositeTarget = nullptr;  // 转场快照（crossfade 用）
     void* ScratchTexture = nullptr;       // 软件 DrawBuffer 上传用的一般贴图
     bool TransitionActive = false;
@@ -237,7 +241,7 @@ public:
     tTJSNI_BaseLayer* GetPrimaryLayer() override;
     tTJSNI_BaseLayer* GetFocusedLayer() override;
     void SetFocusedLayer(tTJSNI_BaseLayer* layer) override;
-    void RequestInvalidation(const tTVPRect& rect) override {}
+    void RequestInvalidation(const tTVPRect& rect) override;
     void Update() override;
     void Show() override;
     bool WaitForVBlank(tjs_int* in_vblank, tjs_int* delayed) override { return false; }
@@ -622,5 +626,16 @@ public:
     tjs_int getBackIndex() { return backIndex; }
     void setBackIndex(tjs_int v) { backIndex = v; }
 };
+
+inline const uint8_t* ComputeDirtyRectSource(const uint8_t* base,
+                                             tjs_int pitch,
+                                             tjs_int x0,
+                                             tjs_int y0)
+{
+    if (!base || pitch <= 0 || x0 < 0 || y0 < 0)
+        return nullptr;
+    return base + static_cast<size_t>(y0) * static_cast<size_t>(pitch) +
+           static_cast<size_t>(x0) * 4u;
+}
 
 } // namespace drawdevice
